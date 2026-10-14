@@ -83,6 +83,9 @@ def main():
     parser.add_argument("run_dirs", nargs="+")
     args = parser.parse_args()
     for run_dir in args.run_dirs:
+        if not load_results(run_dir):
+            print(f"skipping {run_dir}: no result files (run did not finish)")
+            continue
         text = summarize(run_dir)
         with open(os.path.join(run_dir, "summary.md"), "w") as f:
             f.write(text)
