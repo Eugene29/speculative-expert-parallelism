@@ -3,3 +3,6 @@ models/Qwen3.6-35B-A3B
 
 logs
 profiles
+data
+results
+__pycache__
