@@ -1,0 +1,183 @@
+<title>Speculative EP Progress, Oct 13</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,500;8..60,650&family=Public+Sans:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: single reading column, wide tables scroll in place; status chips and to-scale bars carry the results. */
+:root {
+  --bg: #f6f8f9; --surface: #ffffff; --fg: #18232b; --muted: #55656f; --rule: #d5dde2;
+  --accent: #0f6b7a; --accent-soft: #d8ecef; --good: #23784a; --warn: #9a6a0c; --bad: #a33a2f;
+  --bar-base: #9fb1bb;
+  --display: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --body: "Public Sans", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #11181d; --surface: #182229; --fg: #e3eaee; --muted: #9aaab3; --rule: #2c3a43;
+  --accent: #5cc0cf; --accent-soft: #1d3a40; --good: #6cc892; --warn: #e2b34f; --bad: #ec8a7e;
+  --bar-base: #4c5d67; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #11181d; --surface: #182229; --fg: #e3eaee; --muted: #9aaab3; --rule: #2c3a43;
+  --accent: #5cc0cf; --accent-soft: #1d3a40; --good: #6cc892; --warn: #e2b34f; --bad: #ec8a7e;
+  --bar-base: #4c5d67; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font: 16px/1.6 var(--body); }
+main { max-width: 52rem; margin: 0 auto; padding-inline: 20px; padding-block: 40px 64px; display: grid; gap: 40px; }
+header { display: grid; gap: 8px; border-bottom: 1px solid var(--rule); padding-bottom: 24px; }
+.eyebrow { font: 600 12px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+h1 { font: 650 clamp(28px, 5vw, 40px)/1.15 var(--display); margin: 0; text-wrap: balance; }
+h2 { font: 650 24px/1.25 var(--display); margin: 0 0 12px; text-wrap: balance; }
+h3 { font: 600 15px/1.4 var(--body); margin: 20px 0 8px; }
+p, ul, ol { margin: 0 0 12px; max-width: 68ch; }
+li { margin-bottom: 6px; }
+.meta { color: var(--muted); font-size: 14px; }
+code { font: 13px var(--mono); background: var(--accent-soft); padding: 1px 5px; border-radius: 3px; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.takeaways { list-style: none; padding: 0; display: grid; gap: 12px; }
+.takeaways li { display: grid; grid-template-columns: 5.5rem 1fr; gap: 14px; align-items: baseline; margin: 0; }
+.takeaways li > span:last-child { min-width: 0; }
+.figure { font: 600 20px/1 var(--mono); color: var(--accent); text-align: right; font-variant-numeric: tabular-nums; }
+.callout { background: var(--surface); border: 1px solid var(--rule); border-left: 3px solid var(--warn); padding: 14px 16px; border-radius: 4px; max-width: 68ch; }
+.callout p { margin: 0; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font: 600 12px/1.4 var(--body); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+td.n, th.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chip { display: inline-block; font: 600 11px/1 var(--mono); letter-spacing: .04em; text-transform: uppercase; padding: 4px 7px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+.chip.done { color: var(--good); } .chip.proto { color: var(--accent); } .chip.partial, .chip.sim { color: var(--warn); }
+.bars { display: grid; gap: 22px; }
+.bargroup { display: grid; gap: 6px; }
+.bargroup h3 { margin: 0 0 4px; }
+.bar { display: grid; grid-template-columns: 8.5rem 1fr; gap: 10px; align-items: center; font-size: 13px; }
+.track { position: relative; height: 22px; min-width: 0; }
+.fill { height: 100%; background: var(--accent); border-radius: 2px; }
+.fill.base { background: var(--bar-base); }
+.val { position: absolute; top: 0; height: 22px; display: flex; align-items: center; padding-left: 8px; font: 12px var(--mono); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.axis { display: grid; grid-template-columns: 8.5rem 1fr; gap: 10px; font: 11px var(--mono); color: var(--muted); }
+.axis div:last-child { display: flex; justify-content: space-between; border-top: 1px solid var(--rule); padding-top: 4px; }
+.foot { font-size: 13px; color: var(--muted); }
+@media (max-width: 480px) {
+  .takeaways li { grid-template-columns: 4.2rem 1fr; gap: 10px; }
+  .figure { font-size: 16px; }
+  .bar, .axis { grid-template-columns: 6.5rem 1fr; }
+}
+</style>
+
+<main>
+  <header>
+    <div class="eyebrow">Progress report · overnight run of 2026-10-13</div>
+    <h1>Speculative expert parallelism on Perlmutter</h1>
+    <p class="meta">Qwen3.6-35B-A3B (40 MoE layers, 256 experts, top-8, bf16) under DeepSpeed AutoEP · A100 nodes, 4 GPUs each · inference experiments for a technique aimed at training · branch <code>spec-ep-experiments</code></p>
+  </header>
+
+  <section>
+    <h2>Summary</h2>
+    <ul class="takeaways">
+      <li><span class="figure">11x</span><span>Drop in per-GPU forward throughput going from 1 node (EP 4) to 2 nodes (EP 8). On 2 nodes the all-to-all is 90% of GPU time.</span></li>
+      <li><span class="figure">0.80</span><span>Recall of the true top-8 experts when layer L's router is applied to layer L-1's input, with no training. With a 16-expert budget it is 0.95. Trained MLPs did not beat it.</span></li>
+      <li><span class="figure">2.17x</span><span>Throughput gain on 2 nodes from caching 64 remote experts per layer on each GPU. Output matches plain AutoEP exactly.</span></li>
+      <li><span class="figure">+21%</span><span>Prediction-driven caching over static caching at the same memory, when each GPU sees mostly one data domain. On mixed data the two tie.</span></li>
+      <li><span class="figure">0.76x</span><span>Worst case on 1 node: the cache costs 5–25% there and for small-batch decode, because intra-node all-to-all is already cheap.</span></li>
+    </ul>
+    <div class="callout"><p><strong>Check first:</strong> inter-node all-to-all ran at 2.3 GiB/s against 120 GiB/s within a node. That looks like NCCL's TCP fallback rather than RDMA over Slingshot. With RDMA the gap shrinks about 10x and the cost trade-offs below change.</p></div>
+  </section>
+
+  <section>
+    <h2>Status against the plan</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Plan item</th><th>Status</th><th>Outcome</th></tr></thead>
+        <tbody>
+          <tr><td>Benchmark DeepSpeed EP on 1 and 2 nodes</td><td><span class="chip done">done</span></td><td>38.2k tok/s forward on 1 node, 6.7k on 2</td></tr>
+          <tr><td>Profile with every rank in one trace</td><td><span class="chip done">done</span></td><td>One CPU and one GPU row per rank, aligned to about 0.1 ms across nodes</td></tr>
+          <tr><td>Compare tok/s with <code>test_qwen.py</code></td><td><span class="chip done">done</span></td><td>Stock HF on one GPU, same prompts and timing as the EP runs</td></tr>
+          <tr><td>Predict experts from the previous layer's activation</td><td><span class="chip done">done</span></td><td>Recall@8 0.80, @16 0.95</td></tr>
+          <tr><td>Predict experts with a trained MLP before attention</td><td><span class="chip done">done</span></td><td>0.77–0.80; reusing the router is better</td></tr>
+          <tr><td>Node-level expert loading with eviction</td><td><span class="chip proto">prototype</span></td><td>Gain-based eviction; plain LRU-style swapping cost more than it saved</td></tr>
+          <tr><td>Global non-evictable copy of every expert</td><td><span class="chip partial">partial</span></td><td>Pinned host pool holds every expert; fetching from a peer GPU is not built yet</td></tr>
+          <tr><td>Shuffle experts for load balance</td><td><span class="chip sim">simulated</span></td><td>Load max/mean 1.24 → 1.03 on 8 ranks</td></tr>
+          <tr><td>Azad's co-activation clusters</td><td><span class="chip sim">simulated</span></td><td>Ranks a token's experts span: 5.27 → 3.54 on 8 ranks</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Baselines</h2>
+    <p>Total tokens per second over all GPUs. Forward is a teacher-forced pass, the shape of a training step's forward.</p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Workload</th><th class="n">1 GPU, stock HF</th><th class="n">1 GPU, AutoEP</th><th class="n">1 node, EP 4</th><th class="n">2 nodes, EP 8</th></tr></thead>
+        <tbody>
+          <tr><td>decode, batch 1</td><td class="n">17.2</td><td class="n">10.1</td><td class="n">32.6</td><td class="n">58.0</td></tr>
+          <tr><td>decode, batch 16</td><td class="n">211</td><td class="n">129</td><td class="n">422</td><td class="n">686</td></tr>
+          <tr><td>forward, 512 tok/GPU</td><td class="n">1,542</td><td class="n">3,586</td><td class="n">14,582</td><td class="n">5,814</td></tr>
+          <tr><td>forward, 8192 tok/GPU</td><td class="n">12,828</td><td class="n">12,013</td><td class="n">38,185</td><td class="n">6,690</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="foot">AutoEP's MoE layer alone makes decode about 40% slower than stock HF on one GPU, before any communication.</p>
+  </section>
+
+  <section>
+    <h2>Expert cache on 2 nodes</h2>
+    <p>Forward pass, 8192 tokens per GPU per step, total tok/s. Bars share one scale from 0 to 15,000.</p>
+    <div class="bars">
+      <div class="bargroup">
+        <h3>Mixed data on every GPU</h3>
+        <div class="bar"><span>no cache</span><div class="track"><div class="fill base" style="width:44.6%"></div><span class="val" style="left:44.6%">6,690</span></div></div>
+        <div class="bar"><span>static, 32 slots</span><div class="track"><div class="fill" style="width:68.3%"></div><span class="val" style="left:68.3%">10,239 · 1.53x</span></div></div>
+        <div class="bar"><span>speculative, 32</span><div class="track"><div class="fill" style="width:69.8%"></div><span class="val" style="left:69.8%">10,467 · 1.56x</span></div></div>
+        <div class="bar"><span>static, 64 slots</span><div class="track"><div class="fill" style="width:96.6%"></div><span class="val" style="left:auto;right:4%;color:var(--bg)">14,485 · 2.17x</span></div></div>
+      </div>
+      <div class="bargroup">
+        <h3>One domain per GPU</h3>
+        <div class="bar"><span>no cache*</span><div class="track"><div class="fill base" style="width:44.6%"></div><span class="val" style="left:44.6%">6,690</span></div></div>
+        <div class="bar"><span>static, 32 slots</span><div class="track"><div class="fill" style="width:64.4%"></div><span class="val" style="left:64.4%">9,667 · 1.44x</span></div></div>
+        <div class="bar"><span>speculative, 32</span><div class="track"><div class="fill" style="width:77.7%"></div><span class="val" style="left:77.7%">11,662 · 1.74x</span></div></div>
+      </div>
+      <div class="axis"><div></div><div><span>0</span><span>5,000</span><span>10,000</span><span>15,000</span></div></div>
+    </div>
+    <p class="foot">* The domain-shard baseline did not finish before the allocation ended; the mixed-data baseline is used (same remote share, 87.4%).</p>
+    <h3>Why it works</h3>
+    <ul>
+      <li>One expert (6.3 MB) loads from pinned host memory in 0.25 ms, or 0.10 ms from a GPU on the same node.</li>
+      <li>Copies on a side stream did not slow concurrent compute (5.40 → 5.42 ms).</li>
+      <li>At the measured inter-node rate a fetch pays off once it saves about 72 token round trips. The speculative policy swaps only above that threshold; without it, it swapped about 10 experts per layer per step and lost to static caching.</li>
+      <li>In simulation the predictor lands within 1–2 points of an oracle, so cache size and swap cost are the limits, not prediction quality.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Issues hit</h2>
+    <ul>
+      <li>The 2-node domain-shard baseline was lost when the allocation ended.</li>
+      <li>Editing the sweep script while it ran stalled the queue, costing about 15 minutes of 2-node time.</li>
+      <li>On 40 GB GPUs, NCCL failed after the caches were built until freed memory was returned to the allocator, and a 64-slot cache with EP 4 ran out of memory.</li>
+      <li>The prototype's partitioning step adds about 1 ms per layer at 512 tokens, which is why it loses on one node.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Next steps</h2>
+    <ol>
+      <li>Check whether NCCL can use the Slingshot OFI plugin, then rerun the 2-node baseline. With RDMA the break-even rises to about 700 saved assignments per swap.</li>
+      <li>Fetch experts from peer GPUs on the same node (3.5x faster than host) as the plan's global non-evictable copy.</li>
+      <li>Estimate training-time costs: gradient sync and weight refresh for each replica, and the memory optimizer state leaves for cache slots.</li>
+      <li>Fuse the partitioning into the router to remove the 1-node overhead.</li>
+      <li>Initialise the learned predictor from the router weights.</li>
+      <li>Run on 4 or more nodes, where the inter-node share of traffic grows.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Where things are</h2>
+    <ul>
+      <li>Write-up with full detail: <code>docs/results.md</code>; every run: <code>docs/results_table.md</code>.</li>
+      <li>Prototype layer: <code>src/specep/spec_layer.py</code>; benchmark driver: <code>scripts/bench_ep.py</code>.</li>
+      <li>Merged all-rank traces: <code>results/&lt;run&gt;/trace_merged.json.gz</code>, opened at <a href="https://ui.perfetto.dev">ui.perfetto.dev</a>.</li>
+      <li>Raw results and logs: <code>$PSCRATCH/spec_ep/</code>. Compute used: about 7 node-hours on <code>m5421_g</code>.</li>
+    </ul>
+  </section>
+</main>
