@@ -1,5 +1,6 @@
 """Load the Qwen3.6 text backbone and shard its MoE layers with DeepSpeed AutoEP."""
 
+import resource
 import time
 
 import hjson
@@ -67,5 +68,7 @@ def load_ep_model(model_path: str, ep_config, rank: int, world_size: int, tiny_l
     torch.cuda.synchronize()
     print(f"[rank {rank}] {len(ep_layers)} MoE layers -> AutoEP(ep_size={ep_config.autoep_size}), "
           f"{sum(p.numel() for p in model.parameters()) / 1e9:.1f}B local params, "
-          f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB on GPU, setup {time.time() - t0:.0f}s", flush=True)
+          f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB on GPU, "
+          f"host peak {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.0f} GiB, "
+          f"setup {time.time() - t0:.0f}s", flush=True)
     return model, ep_layers

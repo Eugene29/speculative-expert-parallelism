@@ -32,7 +32,8 @@ from specep.model import load_ep_config, load_ep_model, load_tokenizer
 from specep.profiling import op_tables, profiled, stage_table
 from specep.routing_trace import RoutingRecorder
 from specep.runtime import init_distributed, rank_label
-from specep.spec_layer import extract_expert_weights, install_static_cache, static_cache_plan
+from specep.spec_layer import (extract_expert_weights, install_speculative_cache, install_static_cache,
+                               static_cache_plan)
 
 
 def parse_args():
@@ -58,6 +59,15 @@ def parse_args():
                         help="with --record-routing: also save pre-attention activations of these layers")
     parser.add_argument("--cache-slots", type=int, default=0,
                         help="prototype: replicate this many remote experts per layer on every rank")
+    parser.add_argument("--cache-policy", choices=["static", "speculative"], default="static",
+                        help="static: fixed popular experts; speculative: refill every step from a host pool, "
+                        "guided by the next layer's router applied one layer early")
+    parser.add_argument("--cache-pool", type=int, default=96,
+                        help="speculative: experts per layer kept in pinned host memory (most popular first)")
+    parser.add_argument("--cache-margin", type=float, default=1.5,
+                        help="speculative: predicted use must exceed a cached expert's by this factor to evict it")
+    parser.add_argument("--cache-decay", type=float, default=0.0,
+                        help="speculative: moving-average factor of predicted use (0 = this step only)")
     parser.add_argument("--cache-popularity", help="[L, E] .npy of expert usage that decides which experts are "
                         "replicated (default: arbitrary experts, for smoke tests)")
     parser.add_argument("--tiny-layers", type=int, help="smoke test: random model with this many layers")
@@ -79,6 +89,8 @@ def reset_expert_counts(ep_layers):
         layer.tokens_per_expert.zero_()
         if hasattr(layer, "served"):
             layer.served.zero_()
+        if hasattr(layer, "swaps"):
+            layer.swaps.zero_()
 
 
 @torch.inference_mode()
@@ -102,7 +114,7 @@ def expert_counts(ep_layers):
 
 
 def run_workload(args, mode, batch_size, rank, world_size, ep_size, tokenizer, model, ep_layers, recorder):
-    cache = f"_c{args.cache_slots}" if args.cache_slots else ""
+    cache = f"_c{args.cache_slots}{args.cache_policy[:4]}" if args.cache_slots else ""
     tag = f"{mode}_ep{ep_size}_w{world_size}_b{batch_size}{cache}{args.tag_suffix}"
     out_dir = os.path.join(args.out_dir, tag)
     os.makedirs(out_dir, exist_ok=True)
@@ -137,6 +149,7 @@ def run_workload(args, mode, batch_size, rank, world_size, ep_size, tokenizer, m
         "tag": tag, "rank": rank, "label": rank_label(rank), "world_size": world_size, "ep_size": ep_size,
         "mode": mode, "batch_size": batch_size, "sharding": args.sharding,
         "units": timed_units, "tokens_per_unit": tokens_per_unit, "cache_slots": args.cache_slots,
+        "cache_policy": args.cache_policy if args.cache_slots else None,
     }  # yapf: disable
     if args.cache_slots:
         check_ids = inputs["input_ids"] if mode == "decode" else batches[0][0].cuda()
@@ -166,6 +179,10 @@ def run_workload(args, mode, batch_size, rank, world_size, ep_size, tokenizer, m
         if args.cache_slots:
             # Assignments this rank served from [its cache, its home experts, other ranks].
             result["served"] = torch.stack([layer.served for layer in ep_layers]).sum(dim=0).tolist()
+        if args.cache_slots and args.cache_policy == "speculative":
+            # Experts copied host -> GPU, per layer per forward call (timed section only).
+            calls = args.repeats * (timed_units if mode == "forward" else timed_units + 1)
+            result["swaps_per_layer_call"] = sum(int(layer.swaps) for layer in ep_layers) / len(ep_layers) / calls
         result["gpu_gib"] = torch.cuda.max_memory_allocated() / 2**30
         print(f"[rank {rank}] {tag}: {result['tokens_per_s']:.1f} tok/s per rank "
               f"(repeats: {', '.join(f'{r:.1f}' for r in rates)})", flush=True)
@@ -206,13 +223,17 @@ def main():
         popularity = np.ones((len(specs), specs[0].num_experts))
         if args.cache_popularity:
             popularity = np.load(args.cache_popularity)
+        speculative = args.cache_policy == "speculative"
         cache["plan"] = static_cache_plan(popularity, ep_config.autoep_size, rank % ep_config.autoep_size,
-                                          args.cache_slots)
-        cache["weights"] = extract_expert_weights(hf_model, specs, cache["plan"])
+                                          args.cache_pool if speculative else args.cache_slots)
+        cache["weights"] = extract_expert_weights(hf_model, specs, cache["plan"], pinned_host=speculative)
 
     model, ep_layers = load_ep_model(args.model_path, ep_config, rank, world_size, tiny_layers=args.tiny_layers,
                                      before_replace=stash_cache_weights if args.cache_slots else None)
-    if args.cache_slots:
+    if args.cache_slots and args.cache_policy == "speculative":
+        install_speculative_cache(ep_layers, cache["plan"], cache["weights"], args.cache_slots, args.cache_margin,
+                                  args.cache_decay)
+    elif args.cache_slots:
         install_static_cache(ep_layers, cache["plan"], cache["weights"])
     recorder = None
     if args.record_routing:
