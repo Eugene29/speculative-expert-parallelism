@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--tasks-per-node", type=int, default=4)
     parser.add_argument("--seqs-per-step", type=int, nargs="+", default=[1, 8])
     parser.add_argument("--slots", type=int, nargs="+", default=[0, 8, 16, 32, 64])
+    parser.add_argument("--min-gain", type=float, default=72.0,
+                        help="assignments a swap must win in the `gain` policy (see bench_ep.py --cache-min-gain)")
     args = parser.parse_args()
 
     trace = analysis.load_forward_trace(sorted(glob.glob(os.path.join(args.run_dir, "routing_rank*.npz"))))
@@ -98,7 +100,8 @@ def main():
                 true_counts = analysis.count_matrices(trace.true, deal, trace.seq_len)
                 predicted = {name: analysis.count_matrices(pred, deal, trace.seq_len)
                              for name, pred in top_predictions.items()}  # yapf: disable
-                rows = analysis.simulate_cache(true_counts, predicted, args.slots, args.tasks_per_node)
+                rows = analysis.simulate_cache(true_counts, predicted, args.slots, args.tasks_per_node,
+                                               min_gain=args.min_gain)
                 setting = {"ranks": ranks, "nodes": ranks // args.tasks_per_node, "sharding": sharding,
                            "tokens_per_step": seqs * trace.seq_len, "steps": int(deal.shape[0])}  # yapf: disable
                 report["simulation"].append({**setting, "rows": rows})

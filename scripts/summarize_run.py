@@ -30,6 +30,8 @@ def local_fraction(result: dict) -> float:
         from_cache, from_home, from_remote = result["served"]
         return (from_cache + from_home) / (from_cache + from_home + from_remote)
     counts = np.array(result["expert_counts"])  # [L, E]
+    if not result["ep_size"]:
+        return 1.0  # stock HF model: every expert is local
     per_rank = counts.shape[1] // result["ep_size"]
     home = result["rank"] % result["ep_size"]
     return counts[:, home * per_rank:(home + 1) * per_rank].sum() / counts.sum()

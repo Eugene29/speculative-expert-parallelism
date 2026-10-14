@@ -17,12 +17,13 @@ Two policies decide what is cached:
 DeepSpeed is not modified: existing AutoEPMoELayer instances are converted in place.
 """
 
+import deepspeed.comm as dist
 import numpy as np
 import torch
+from deepspeed.moe.ep_count import count_tokens_per_expert
 from deepspeed.moe.ep_experts import GroupedExperts
 from deepspeed.moe.ep_repack import repack_expert_weights
 from deepspeed.module_inject.auto_ep_layer import (AutoEPMoELayer, RouterOutput, _AllToAllV,
-                                                   _split_plan_from_expert_counts,
                                                    apply_scores_before_experts_if_enabled, combine_from_routed,
                                                    fused_token_ops, permute_by_local_expert,
                                                    unpermute_by_local_expert)
@@ -57,20 +58,29 @@ def extract_expert_weights(model, specs, plan: np.ndarray, pinned_host: bool = F
 
 
 class SpecEPMoELayer(AutoEPMoELayer):
-    """AutoEPMoELayer plus a cache of replicated remote experts."""
+    """AutoEPMoELayer plus a cache of replicated remote experts.
+
+    ``self.experts`` holds the home experts followed by the cache slots, so that tokens arriving
+    from other ranks and tokens served from the cache run through one grouped GEMM.
+    """
 
     @classmethod
     def convert(cls, layer: AutoEPMoELayer, slots: int) -> "SpecEPMoELayer":
         """Turn an AutoEP layer that is already on its GPU into a SpecEP layer with an empty cache."""
         if layer.ep_size == 1 or layer.folding_group_handles is not None:
             raise ValueError("the expert cache needs plain expert parallelism with ep_size > 1")
-        device = layer.experts.w1.device
+        home = layer.experts
+        device, dtype = home.w1.device, home.w1.dtype
+        experts = GroupedExperts(dim=layer.hidden_size, hidden_dim=home.w1.shape[1],
+                                 num_experts=layer.num_local_experts + slots, use_grouped_mm=home.use_grouped_mm)
+        experts.use_triton_grouped_mm = home.use_triton_grouped_mm
+        experts.to(device, dtype).requires_grad_(False)
+        for name in ("w1", "w2", "w3"):
+            getattr(experts, name).data[:layer.num_local_experts] = getattr(home, name).data
+        layer.experts = experts
+
         layer.__class__ = cls
         layer.cache_slots = slots
-        layer.cache = GroupedExperts(dim=layer.hidden_size, hidden_dim=layer.experts.w1.shape[1], num_experts=slots,
-                                     use_grouped_mm=layer.experts.use_grouped_mm).to(device, layer.experts.w1.dtype)
-        layer.cache.use_triton_grouped_mm = layer.experts.use_triton_grouped_mm
-        layer.cache.requires_grad_(False)
         # slot_of[e] is the cache slot holding global expert e, or -1.
         layer.register_buffer("slot_of", torch.full((layer.num_experts, ), -1, dtype=torch.long, device=device),
                               persistent=False)
@@ -82,18 +92,34 @@ class SpecEPMoELayer(AutoEPMoELayer):
         layer._fill_pending = False
         return layer
 
-    def attach_pool(self, pool_ids: torch.Tensor, pool_weights, side_stream, margin: float, decay: float) -> None:
+    def _cache_weights(self):
+        """Views of the cache slots inside the expert weight tensors."""
+        return tuple(w[self.num_local_experts:] for w in (self.experts.w1, self.experts.w2, self.experts.w3))
+
+    @torch.no_grad()
+    def fill(self, slots: torch.Tensor, expert_ids: torch.Tensor, w1, w2, w3) -> None:
+        """Load experts ``expert_ids`` into cache ``slots``, evicting whatever those slots held."""
+        self.slot_of[self.slot_of.unsqueeze(1).eq(slots).any(dim=1)] = -1
+        for cached, new in zip(self._cache_weights(), (w1, w2, w3)):
+            cached[slots] = new
+        self.slot_of[expert_ids] = slots
+
+    def attach_pool(self, pool_ids: torch.Tensor, pool_weights, side_stream, margin: float, decay: float,
+                    min_gain: float = 0.0) -> None:
         """Enable speculative fills from a pinned host pool holding experts ``pool_ids``.
 
         ``margin``: a predicted expert replaces a cached one only if its score is more than
         ``margin`` times higher, which keeps near-ties from churning the cache.
+        ``min_gain``: ... and only if it is predicted to serve at least this many more assignments.
+        Copying an expert costs far more bytes than sending a token, so a swap pays for itself
+        only above ``expert_bytes / host_bandwidth * network_bandwidth / (2 * token_bytes)``.
         ``decay``: scores are an exponential moving average of predicted use; 0 trusts only the
         current step (large batches), values near 1 behave like a frequency/recency cache (decode).
         """
         device = self.slot_of.device
         self.pool = pool_weights
         self.side_stream = side_stream
-        self.margin, self.decay = margin, decay
+        self.margin, self.decay, self.min_gain = margin, decay, min_gain
         pool_ids = pool_ids.to(device)
         self.register_buffer("pool_index", torch.full((self.num_experts, ), -1, dtype=torch.long, device=device),
                              persistent=False)
@@ -109,7 +135,7 @@ class SpecEPMoELayer(AutoEPMoELayer):
         """Predict this layer's routing from the previous layer's MoE input and start fetching experts."""
         with record_function("specep/speculate"):
             predicted = self.router.gate(previous_moe_input).topk(self.top_k, dim=-1).indices
-            counts = torch.bincount(predicted.reshape(-1), minlength=self.num_experts)
+            counts = count_tokens_per_expert(predicted, self.num_experts)
             self.score.mul_(self.decay).add_(counts)
 
             # Pair the best uncached pool experts with the weakest cached ones and swap while it pays.
@@ -117,14 +143,14 @@ class SpecEPMoELayer(AutoEPMoELayer):
             candidates[self.expert_in_slot] = -1.0
             best_scores, best_experts = candidates.topk(self.cache_slots)
             weakest_scores, weakest_slots = self.score[self.expert_in_slot].sort()
-            swap = (best_scores > self.margin * weakest_scores) & (best_scores > 0)
+            swap = (best_scores > self.margin * weakest_scores) & (best_scores - weakest_scores > self.min_gain)
             # One host sync; it also guarantees earlier readers of this cache have finished.
             slots, pool_rows = torch.stack((weakest_slots, self.pool_index[best_experts]))[:, swap].tolist()
             if not slots:
                 return
             with torch.cuda.stream(self.side_stream):
                 for slot, row in zip(slots, pool_rows):
-                    for cached, pooled in zip((self.cache.w1, self.cache.w2, self.cache.w3), self.pool):
+                    for cached, pooled in zip(self._cache_weights(), self.pool):
                         cached[slot].copy_(pooled[row], non_blocking=True)
             self._fill_pending = True
 
@@ -134,26 +160,15 @@ class SpecEPMoELayer(AutoEPMoELayer):
             self.expert_in_slot[slots] = experts
             self.swaps += len(slots)
 
-    @torch.no_grad()
-    def fill(self, slots: torch.Tensor, expert_ids: torch.Tensor, w1, w2, w3) -> None:
-        """Load experts ``expert_ids`` into cache ``slots``, evicting whatever those slots held."""
-        self.slot_of[self.slot_of.unsqueeze(1).eq(slots).any(dim=1)] = -1
-        self.cache.w1[slots] = w1
-        self.cache.w2[slots] = w2
-        self.cache.w3[slots] = w3
-        self.slot_of[expert_ids] = slots
-
     def forward(self, hidden_states: torch.Tensor):
-        if not self.cache_enabled:
-            return super().forward(hidden_states)
-
         bsz, seqlen, hdim = hidden_states.shape
+        ep_size, num_home, num_slots = self.ep_size, self.num_local_experts, self.cache_slots
         x = hidden_states.reshape(-1, hdim)  # [T, H]
         with record_function("autoep/router"):
             ro = RouterOutput(*self.router(x, self.expert_bias))
         with torch.no_grad():
             self.tokens_per_expert.add_(ro.num_tokens_per_expert)
-        if self.next_layer is not None:
+        if self.cache_enabled and self.next_layer is not None:
             self.next_layer.speculate(x)
         if self._fill_pending:
             # Experts fetched for this layer must have landed before the cache is read.
@@ -163,39 +178,48 @@ class SpecEPMoELayer(AutoEPMoELayer):
         # Order the T*K assignments as [cached, by slot | everything else, by global expert id].
         with record_function("specep/partition"):
             experts = ro.selected_experts.reshape(-1)
-            slots = self.slot_of[experts]
-            key = torch.where(slots >= 0, slots, self.cache_slots + experts)
+            slots = self.slot_of[experts] if self.cache_enabled else torch.full_like(experts, -1)
+            key = torch.where(slots >= 0, slots, num_slots + experts)
             order = torch.argsort(key, stable=True)
-            counts = torch.bincount(key, minlength=self.cache_slots + self.num_experts).to(torch.int32)
-            cache_counts, routed_counts = counts[:self.cache_slots], counts[self.cache_slots:]
-            num_cached = int(cache_counts.sum())
-            cached_idx, routed_idx = order[:num_cached], order[num_cached:]
-            first_home = self.ep_rank * self.num_local_experts
-            num_home = routed_counts[first_home:first_home + self.num_local_experts].sum()
-            self.served += torch.stack((cache_counts.sum(), num_home, routed_counts.sum() - num_home))
-        flat_scores = ro.top_scores.reshape(-1)
+            counts = count_tokens_per_expert(key, num_slots + self.num_experts)  # unlike bincount, no host sync
+            cache_counts, routed_counts = counts[:num_slots], counts[num_slots:]
 
-        # Everything not cached takes the ordinary AutoEP route (home experts included).
+        # As AutoEP's split plan: exchange per-expert counts, then read all sizes in one host sync.
+        with record_function("autoep/split_plan"):
+            send_counts = routed_counts.view(ep_size, num_home)  # row = destination rank
+            recv_counts = torch.empty_like(send_counts)  # row = source rank
+            dist.all_to_all_single(recv_counts.view(-1), send_counts.reshape(-1).contiguous(), group=self.ep_group)
+            sizes = torch.cat((send_counts.sum(dim=1), recv_counts.sum(dim=1), cache_counts.sum().view(1)))
+            sizes = sizes.cpu().tolist()
+            input_splits, output_splits, num_cached = sizes[:ep_size], sizes[ep_size:2 * ep_size], sizes[-1]
+        with torch.no_grad():
+            from_home = send_counts[self.ep_rank].sum()
+            self.served += torch.stack((cache_counts.sum(), from_home, routed_counts.sum() - from_home))
+
+        cached_idx, routed_idx = order[:num_cached], order[num_cached:]
+        flat_scores = ro.top_scores.reshape(-1)
         routed = apply_scores_before_experts_if_enabled(x[routed_idx // self.top_k], flat_scores[routed_idx],
                                                         score_apply=self.score_apply)
-        with record_function("autoep/split_plan"):
-            plan = _split_plan_from_expert_counts(routed_counts, self.ep_size, self.num_local_experts, self.ep_group)
-        with record_function("autoep/dispatch_a2a"):
-            routed = _AllToAllV.apply(self.ep_group, routed, plan.input_splits, plan.output_splits)
-        with record_function("autoep/experts"):
-            routed, perm, aligned_counts, n_tokens = permute_by_local_expert(routed, plan.local_counts_by_source)
-            routed = unpermute_by_local_expert(self.experts(routed, aligned_counts), perm, n_tokens)
-        with record_function("autoep/combine_a2a"):
-            routed = _AllToAllV.apply(self.ep_group, routed, plan.output_splits, plan.input_splits)
+        cached = apply_scores_before_experts_if_enabled(x[cached_idx // self.top_k], flat_scores[cached_idx],
+                                                        score_apply=self.score_apply)
 
-        # Cached assignments never leave this rank.
-        with record_function("specep/cached_experts"):
-            cached = x.new_empty((0, hdim))
-            if num_cached:
-                cached = apply_scores_before_experts_if_enabled(x[cached_idx // self.top_k], flat_scores[cached_idx],
-                                                                score_apply=self.score_apply)
-                cached, perm, aligned_counts, n_tokens = permute_by_local_expert(cached, cache_counts)
-                cached = unpermute_by_local_expert(self.cache(cached, aligned_counts), perm, n_tokens)
+        # Everything not cached takes the ordinary AutoEP route (home experts included).
+        with record_function("autoep/dispatch_a2a"):
+            received = _AllToAllV.apply(self.ep_group, routed, input_splits, output_splits)
+
+        # Cached assignments never leave this rank: they join the received tokens as one more
+        # "source" whose experts are the cache slots.
+        with record_function("autoep/experts"):
+            group_counts = recv_counts.new_zeros((ep_size + 1, num_home + num_slots))
+            group_counts[:ep_size, :num_home] = recv_counts
+            group_counts[ep_size, num_home:] = cache_counts
+            tokens, perm, aligned_counts, n_tokens = permute_by_local_expert(torch.cat((received, cached)),
+                                                                             group_counts)
+            tokens = unpermute_by_local_expert(self.experts(tokens, aligned_counts), perm, n_tokens)
+            received, cached = tokens[:received.shape[0]], tokens[received.shape[0]:]
+
+        with record_function("autoep/combine_a2a"):
+            routed = _AllToAllV.apply(self.ep_group, received, output_splits, input_splits)
 
         expert_output = torch.cat((cached, routed))  # rows follow `order`
         if self.combine_impl == "fused_weighted_sum":
@@ -221,14 +245,14 @@ def install_static_cache(ep_layers, plan: np.ndarray, weights) -> list[SpecEPMoE
 
 
 def install_speculative_cache(ep_layers, pool_plan: np.ndarray, pool_weights, slots: int, margin: float,
-                              decay: float) -> list[SpecEPMoELayer]:
+                              decay: float, min_gain: float = 0.0) -> list[SpecEPMoELayer]:
     """Convert every AutoEP layer, start its cache with the first ``slots`` pool experts, and chain the layers
     so that each one speculates for the next. Layer 0 has no predecessor and keeps its initial cache."""
     side_stream = torch.cuda.Stream()
     converted = []
     for layer, pool_ids, weights in zip(ep_layers, pool_plan, pool_weights):
         layer = SpecEPMoELayer.convert(layer, slots)
-        layer.attach_pool(torch.as_tensor(pool_ids), weights, side_stream, margin, decay)
+        layer.attach_pool(torch.as_tensor(pool_ids), weights, side_stream, margin, decay, min_gain)
         converted.append(layer)
     for layer, next_layer in zip(converted, converted[1:]):
         layer.__dict__["next_layer"] = next_layer

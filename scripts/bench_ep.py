@@ -40,7 +40,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--ep-config", required=True, help="DeepSpeed config with an expert_parallel section")
-    parser.add_argument("--ep-size", type=int, help="override autoep_size from the config")
+    parser.add_argument("--ep-size", type=int, help="override autoep_size from the config; "
+                        "0 runs the stock HF model without AutoEP (single-GPU baseline)")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--out-dir", default="results")
     parser.add_argument("--tag-suffix", default="", help="appended to each workload's result directory name")
@@ -66,6 +67,9 @@ def parse_args():
                         help="speculative: experts per layer kept in pinned host memory (most popular first)")
     parser.add_argument("--cache-margin", type=float, default=1.5,
                         help="speculative: predicted use must exceed a cached expert's by this factor to evict it")
+    parser.add_argument("--cache-min-gain", type=float, default=0.0,
+                        help="speculative: ... and by at least this many assignments (the break-even of copying "
+                        "an expert against sending tokens; about 70 for inter-node NCCL on Perlmutter)")
     parser.add_argument("--cache-decay", type=float, default=0.0,
                         help="speculative: moving-average factor of predicted use (0 = this step only)")
     parser.add_argument("--cache-popularity", help="[L, E] .npy of expert usage that decides which experts are "
@@ -110,6 +114,8 @@ def verify_cache(model, ep_layers, input_ids, rank):
 
 def expert_counts(ep_layers):
     """[L, E] assignments this rank routed to each global expert since the last reset."""
+    if not ep_layers:
+        return torch.zeros(0, 0)
     return torch.stack([layer.tokens_per_expert for layer in ep_layers]).cpu()
 
 
@@ -214,7 +220,8 @@ def run_workload(args, mode, batch_size, rank, world_size, ep_size, tokenizer, m
 def main():
     args = parse_args()
     rank, world_size = init_distributed()
-    ep_config = load_ep_config(args.ep_config, args.ep_size)
+    ep_config = load_ep_config(args.ep_config, args.ep_size) if args.ep_size != 0 else None
+    ep_size = ep_config.autoep_size if ep_config else 0
 
     tokenizer = load_tokenizer(args.model_path)
     cache = {}
@@ -224,7 +231,7 @@ def main():
         if args.cache_popularity:
             popularity = np.load(args.cache_popularity)
         speculative = args.cache_policy == "speculative"
-        cache["plan"] = static_cache_plan(popularity, ep_config.autoep_size, rank % ep_config.autoep_size,
+        cache["plan"] = static_cache_plan(popularity, ep_size, rank % ep_size,
                                           args.cache_pool if speculative else args.cache_slots)
         cache["weights"] = extract_expert_weights(hf_model, specs, cache["plan"], pinned_host=speculative)
 
@@ -232,16 +239,19 @@ def main():
                                      before_replace=stash_cache_weights if args.cache_slots else None)
     if args.cache_slots and args.cache_policy == "speculative":
         install_speculative_cache(ep_layers, cache["plan"], cache["weights"], args.cache_slots, args.cache_margin,
-                                  args.cache_decay)
+                                  args.cache_decay, args.cache_min_gain)
     elif args.cache_slots:
         install_static_cache(ep_layers, cache["plan"], cache["weights"])
+    cache.clear()
+    # NCCL allocates outside PyTorch's pool; give back what building the caches left reserved.
+    torch.cuda.empty_cache()
     recorder = None
     if args.record_routing:
         recorder = RoutingRecorder(model.model.layers, ep_layers, hidden_layers=args.save_hidden_layers)
 
     for workload in args.workloads:
         mode, batch_size = workload.split(":")
-        run_workload(args, mode, int(batch_size), rank, world_size, ep_config.autoep_size, tokenizer, model,
+        run_workload(args, mode, int(batch_size), rank, world_size, ep_size, tokenizer, model,
                      ep_layers, recorder)
 
 

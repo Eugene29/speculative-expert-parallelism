@@ -45,14 +45,19 @@ def load_ep_model(model_path: str, ep_config, rank: int, world_size: int, tiny_l
                   before_replace=None):
     """Build the model with its MoE blocks replaced by AutoEP layers and move it to the current GPU.
 
+    With ``ep_config=None`` the unmodified HF model is returned instead (needs a GPU that fits it).
+
     ``before_replace(model, specs)`` runs while the full, unsharded expert weights are still
     reachable on CPU; the speculative prototype uses it to keep a handle on them.
 
     Returns ``(model, ep_layers)`` with ``ep_layers`` in depth order.
     """
-    validate_autoep_config(ep_config, world_size, pp_size=1, tp_size=1, sp_size=1)
     t0 = time.time()
     model = _build_hf_model(model_path, tiny_layers)
+    if ep_config is None:
+        # Stock HF model on one GPU, as the baseline for AutoEP's own expert implementation.
+        return model.cuda().eval(), []
+    validate_autoep_config(ep_config, world_size, pp_size=1, tp_size=1, sp_size=1)
 
     # AutoEP is applied directly rather than through deepspeed.initialize(), which would build a
     # training engine (optimizer, fp32 master weights) that inference doesn't need.

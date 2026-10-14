@@ -164,8 +164,10 @@ def _top_cache(scores: np.ndarray, allowed: np.ndarray, slots: int) -> np.ndarra
     return mask & allowed
 
 
-def _sticky_cache(scores: np.ndarray, allowed: np.ndarray, slots: int, margin: float) -> np.ndarray:
-    """Cache contents over time when an expert is only evicted for one scoring ``margin`` times higher.
+def _sticky_cache(scores: np.ndarray, allowed: np.ndarray, slots: int, margin: float,
+                  min_gain: float = 0.0) -> np.ndarray:
+    """Cache contents over time when an expert is only evicted for one scoring ``margin`` times higher
+    and at least ``min_gain`` assignments higher.
 
     ``scores`` is ``[steps, ranks, L, E]``. Mirrors SpecEPMoELayer.speculate: the best uncached
     experts are paired with the weakest cached ones and swapped while the margin holds.
@@ -176,7 +178,8 @@ def _sticky_cache(scores: np.ndarray, allowed: np.ndarray, slots: int, margin: f
         weakest = np.argsort(np.where(current, step_scores, np.inf), axis=-1, kind="stable")[..., :slots]
         best = np.argsort(-np.where(allowed & ~current, step_scores, -1.0), axis=-1, kind="stable")[..., :slots]
         best_scores = np.take_along_axis(step_scores, best, axis=-1)
-        swap = (best_scores > margin * np.take_along_axis(step_scores, weakest, axis=-1)) & (best_scores > 0)
+        weakest_scores = np.take_along_axis(step_scores, weakest, axis=-1)
+        swap = (best_scores > margin * weakest_scores) & (best_scores - weakest_scores > min_gain)
         current = current.copy()
         # A swapped-out expert is cleared and a swapped-in one set; unswapped pairs rewrite what was there.
         np.put_along_axis(current, weakest, ~swap, axis=-1)
@@ -186,7 +189,8 @@ def _sticky_cache(scores: np.ndarray, allowed: np.ndarray, slots: int, margin: f
 
 
 def simulate_cache(true_counts: np.ndarray, predicted: dict[str, np.ndarray], slots_list, tasks_per_node: int,
-                   home_of: np.ndarray | None = None, sticky_margin: float = 1.5) -> list[dict]:
+                   home_of: np.ndarray | None = None, sticky_margin: float = 1.5,
+                   min_gain: float = 0.0) -> list[dict]:
     """Remote traffic for several cache policies and cache sizes.
 
     ``true_counts`` and each ``predicted[name]`` are ``[steps, ranks, L, E]``. The first half of
@@ -198,6 +202,7 @@ def simulate_cache(true_counts: np.ndarray, predicted: dict[str, np.ndarray], sl
         <predictor>   the experts with the highest predicted use in this step (speculative)
         <predictor> sticky   the same, but an expert is only evicted by one predicted to be used
                       ``sticky_margin`` times more (what the prototype does, to limit swaps)
+        <predictor> gain     sticky, and the swap must also win at least ``min_gain`` assignments
         oracle        the experts this rank will actually use most in this step (upper bound)
 
     Each row reports ``remote`` (share of assignments leaving the rank), ``inter_node`` (share
@@ -221,6 +226,7 @@ def simulate_cache(true_counts: np.ndarray, predicted: dict[str, np.ndarray], sl
         "history": true_counts[steps // 2 - 1:steps - 1],
         **{name: counts[score] for name, counts in predicted.items()},
         "prev-layer sticky": predicted["prev-layer"][score],
+        "prev-layer gain": predicted["prev-layer"][score],
         "oracle": truth,
     }
     rows = []
@@ -230,6 +236,8 @@ def simulate_cache(true_counts: np.ndarray, predicted: dict[str, np.ndarray], sl
                 cached = np.zeros(truth.shape, bool)
             elif policy.endswith("sticky"):
                 cached = _sticky_cache(policy_scores, ~is_home, slots, sticky_margin)
+            elif policy.endswith("gain"):
+                cached = _sticky_cache(policy_scores, ~is_home, slots, sticky_margin, min_gain)
             else:
                 cached = _top_cache(policy_scores, ~is_home[None], slots)
             local = is_home[None] | cached  # [S, ranks, L, E]
