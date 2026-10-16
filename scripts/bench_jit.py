@@ -39,6 +39,32 @@ def get_ids(tok, T, dev):
     return [ids[:, rank * t:(rank + 1) * t].to(dev) for t in T]
 
 
+@torch.inference_mode()
+def debug_layers(model, rt, ids, dev):
+    """Feed identical captured MoE inputs to every layer under each mode and compare."""
+    caps = {}
+    hooks = [m.register_forward_hook(lambda m, i, o, L=L: caps.__setitem__(L, i[0].clone()))
+             for L, m in enumerate(rt.moes)]
+    rt.mode = "a2a"
+    rt.begin_forward()
+    model(input_ids=ids, use_cache=False)
+    for h in hooks:
+        h.remove()
+    outs = {}
+    for mode in ["a2a", "a2a", "resident", "resident"]:
+        rt.mode = mode
+        for m in rt.moes:
+            m.make_resident(mode == "resident")
+        outs.setdefault(mode, []).append([rt.moes[L](caps[L]) for L in range(len(rt.moes))])
+    for L in range(len(rt.moes)):
+        a0, a1 = outs["a2a"]
+        r0, r1 = outs["resident"]
+        v = torch.tensor([(a0[L] - a1[L]).abs().max(), (r0[L] - r1[L]).abs().max(),
+                          (a0[L] - r0[L]).abs().max()], device=dev).float()
+        dist.all_reduce(v, op=dist.ReduceOp.MAX)
+        print0(f"L{L:02d} a2a-rerun {v[0]:.3g} res-rerun {v[1]:.3g} a2a-vs-res {v[2]:.3g}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, nargs="+", default=[4096, 512, 64, 8])
@@ -68,23 +94,23 @@ def main():
     print0(f"loaded + installed in {time.time() - t0:.0f}s")
     ids_all = get_ids(AutoTokenizer.from_pretrained(MODEL), args.tokens, dev)
 
-    # ---- single-layer correctness vs. HF reference (layer 3, T=first) ----
-    cap = {}
-    h = rt.moes[3].register_forward_hook(lambda m, i, o: cap.update(x=i[0].detach(), y=o.detach()))
-    rt.mode = "a2a"
-    with torch.inference_mode():
-        rt.begin_forward()
-        model(input_ids=ids_all[-1], use_cache=False)
-    h.remove()
     if rank == 0:
         ref_block.to(dev)
+    cap = {}
+    rt.moes[3].register_forward_hook(lambda m, i, o: cap.update(x=i[0].detach(), y=o.detach()))
+
+    def layer_check():
+        """Layer 3 MoE output of the last forward vs. the original HF block on the same input."""
+        if rank != 0:
+            return None
         with torch.inference_mode():
             ref = ref_block(cap["x"])
-        d = (ref.float() - cap["y"].float()).abs()
-        print0(f"[check] layer3 MoE vs HF: max abs {d.max():.4g}, mean abs {d.mean():.4g}, "
-               f"ref mean abs {ref.float().abs().mean():.4g}")
-        del ref_block
-        torch.cuda.empty_cache()
+        return (ref.float() - cap["y"].float()).abs().max().item() / ref.float().abs().max().item()
+
+    if os.environ.get("DEBUG_LAYERS"):
+        debug_layers(model, rt, ids_all[0], dev)
+        dist.destroy_process_group()
+        return
 
     refs = {}
     out = open(logs / "results.jsonl", "a") if rank == 0 else None
@@ -120,7 +146,15 @@ def main():
             dist.all_reduce(peak, op=dist.ReduceOp.MAX)
 
             # correctness vs. a2a logits (last 32 positions + argmax over all positions)
+            lc = layer_check()
             tail, am = logits[0, -32:].float(), logits[0].argmax(-1)
+            # run-to-run determinism within this mode
+            with torch.inference_mode():
+                rt.begin_forward()
+                am2 = model(input_ids=ids, use_cache=False).logits[0].argmax(-1)
+                rt.flush_timing()
+            self_agree = torch.tensor([(am == am2).float().mean().item()], device=dev)
+            dist.all_reduce(self_agree, op=dist.ReduceOp.MIN)
             if mode == "a2a":
                 refs[T] = (tail, am)
                 diff, agree = 0.0, 1.0
@@ -141,7 +175,8 @@ def main():
                        experts_missed=st["missed"], miss_ms_sum_over_ranks=st["miss_ms"],
                        weight_GB_moved=(st["prefetched"] + st["missed"]) * EXPERT_BYTES / 1e9,
                        a2a_internode_GB=st["a2a_internode_tokens"] * 2048 * 2 / 1e9,
-                       logits_maxdiff_vs_a2a=diffmax.item(), argmax_agree_vs_a2a=dd[1].item())
+                       logits_maxdiff_vs_a2a=diffmax.item(), argmax_agree_vs_a2a=dd[1].item(),
+                       argmax_agree_rerun=self_agree.item(), layer3_relerr_vs_hf_rank0=lc)
             print0(json.dumps(rec))
             if out:
                 out.write(json.dumps(rec) + "\n")

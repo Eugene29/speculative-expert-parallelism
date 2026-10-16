@@ -7,7 +7,7 @@
 #SBATCH -q debug
 #SBATCH -J jit-experts
 #SBATCH -o logs/slurm-%j.out
-# Exp 3/4: sbatch scripts/run_jit.sh [bench_jit.py args]   (STEPS="jit ds_eager ds_compiled" to choose)
+# Exp 3/4: sbatch scripts/run_jit.sh (or: salloc -N 2 -q interactive ... bash scripts/run_jit.sh) [bench_jit.py args]   (STEPS="jit ds_eager ds_compiled" to choose)
 cd /global/cfs/cdirs/m5421/eku/spec_ep_worktrees/jit-experts
 
 module load nccl/2.29.2-cu13
@@ -23,8 +23,9 @@ export MASTER_PORT=29500
 python="/dev/shm/spec-EP/bin/python"
 mkdir -p "$LOGS"
 
-sbcast -f /global/cfs/cdirs/m5421/eku/envs/spec-EP.tar /dev/shm/spec-EP.tar
-srun --ntasks-per-node=1 tar -xf /dev/shm/spec-EP.tar -C /dev/shm
+# one task per node (inside salloc, --ntasks-per-node=1 alone still launched 4 tars per node)
+srun -N $SLURM_NNODES -n $SLURM_NNODES --ntasks-per-node=1 bash -c \
+  "rm -rf /dev/shm/spec-EP; cp /global/cfs/cdirs/m5421/eku/envs/spec-EP.tar /dev/shm/ && tar -xf /dev/shm/spec-EP.tar -C /dev/shm"
 source ~/conda_trick.sh
 
 for step in ${STEPS:-jit ds_eager}; do
@@ -34,5 +35,5 @@ for step in ${STEPS:-jit ds_eager}; do
     ds_compiled) cmd="scripts/ds_baseline.py --compile" ;;
   esac
   echo "=== $step: $cmd"
-  srun --ntasks-per-node=4 $python -u $cmd 2>&1 | grep -v "NCCL INFO" | tee -a "$LOGS/run.log"
+  srun -N 2 -n 8 --ntasks-per-node=4 $python -u $cmd 2>&1 | grep -v "NCCL INFO" | tee -a "$LOGS/run.log"
 done
