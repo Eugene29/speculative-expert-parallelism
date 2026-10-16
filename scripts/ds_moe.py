@@ -152,31 +152,62 @@ def save_torch_profile(prof, outdir, verbose=False):
         table = events.table(sort_by="cuda_time_total", row_limit=30)
         (outdir / "profile" / "key_averages.txt").write_text(table)
         
-# def get_avg_flops_per_gpu(engine, batch):
-#     """Not supported after compiled"""
-#     # TODO: Fix the flops looking terrible. Too bad to be true.
-#     prof = FlopsProfiler(engine.module)      # run BEFORE engine.compile()
-#     prof.start_profile()
-#     with torch.inference_mode():
-#         engine(**batch, use_cache=False)
-#     prof.stop_profile()
-#     f = torch.tensor([float(prof.get_total_flops())], device=engine.device)
-#     prof.end_profile()
-#     tot = f.clone()
-#     dist.all_reduce(tot)
-#     print0(f"flops/GPU avg {tot.item()/world_size/1e12:.2f} T")
-#     return tot.item()
-        
+def analytic_fwd_flops(model, seq_len):
+    """Forward FLOPs for one sequence of seq_len tokens (matmul-dominated estimate).
+
+    Linear layers: 2 * params * tokens. Routed experts count only top-k active experts.
+    Full attention: QK^T + AV with causal mask = 2 * T^2 * heads * head_dim.
+    Linear attention (gated delta net): ~4 * T * v_heads * k_dim * v_dim (state update + readout).
+    """
+    cfg = model.config
+    T = seq_len
+    dense, expert = 0, 0
+    for n, p in model.named_parameters():
+        if p.dim() < 2 or "embed_tokens" in n or "norm" in n or "conv1d" in n:
+            continue
+        if ".experts." in n:
+            expert += p.numel()
+        else:
+            dense += p.numel()   # includes attention, router, shared expert, lm_head
+    active_expert = expert / cfg.num_experts * cfg.num_experts_per_tok
+    n_full = sum(1 for t in cfg.layer_types if t == "full_attention")
+    n_lin = cfg.num_hidden_layers - n_full
+    attn_full = n_full * 2 * T * T * cfg.num_attention_heads * cfg.head_dim
+    attn_lin = n_lin * 4 * T * cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim
+    total = 2 * T * (dense + active_expert) + attn_full + attn_lin
+    print0(f"analytic FLOPs/seq: {total/1e12:.2f} T (dense {2*T*dense/1e12:.2f}, experts "
+           f"{2*T*active_expert/1e12:.2f}, full-attn {attn_full/1e12:.2f}, lin-attn {attn_lin/1e12:.2f})")
+    return total
+
+def time_forward(engine, batch, iters=5):
+    times = []
+    for _ in range(iters):
+        torch.cuda.synchronize(engine.device)
+        dist.barrier()
+        strt = time.time()
+        engine(**batch, use_cache=False)
+        torch.cuda.synchronize(engine.device)
+        times.append(time.time() - strt)
+    # slowest rank bounds the step
+    t = torch.tensor(times, device=engine.device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return t.median().item()
+
 def main():
     model_id = "/pscratch/sd/e/eku/spec_ep/models/Qwen3.6-35B-A3B"
     seq_len = 4096
     # ds_config_pth = "configs/qwen_ep4.json"
     ds_config_pth = "configs/qwen_ep8.json"
+    seq_len = int(os.environ.get("SEQ_LEN", seq_len))
+    ds_config_pth = os.environ.get("DS_CONFIG", ds_config_pth)
+    compile_ = os.environ.get("COMPILE", "1") == "1"
     
     model = load_model(model_id)
+    flops_per_seq = analytic_fwd_flops(model, seq_len)
     engine = init_deepspeed(model, ds_config_pth)
     batch = get_batch(model_id, engine.device, seq_len)
-    engine.compile()
+    if compile_:
+        engine.compile()
     
 
     with torch.inference_mode():
@@ -184,28 +215,12 @@ def main():
         engine(**batch, use_cache=False)
         engine(**batch, use_cache=False)
 
-        # Calculate flops without profiler
-        # strt = time.time()
-        # torch.cuda.synchronize(engine.device)
-        # engine(**batch, use_cache=False)
-        # torch.cuda.synchronize(engine.device)
-        # dur = time.time() - strt
-        # TFlops_per_gpu = total_flop_count / dur / 1e12 / world_size
-        # print(f"[{rank}] real TFlops: {TFlops_per_gpu}", flush=True)
-        
-        # Torch profiler pass. The FLOPs profiler hooks are left out, since they add overhead.
-        with torch_profile_ctx() as tprof:
-            with record_function("forward"):
-                outputs = engine(**batch, use_cache=False)
-            torch.cuda.synchronize(engine.device)
-        save_torch_profile(tprof, outdir=logs)
-
-        # DeepSpeed Flops profiler.
-        # prof = start_flops_profile(engine)
-        # outputs = engine(**batch, use_cache=False)
-        # torch.cuda.synchronize(engine.device)
-        # end_flops_profile(prof, outdir=logs)
-        
+        # Measured TFLOPS from analytic FLOP count (each rank processes its own sequence).
+        dur = time_forward(engine, batch)
+        print0(f"config={ds_config_pth} world={world_size} seq={seq_len} compile={compile_} "
+               f"fwd={dur*1e3:.1f} ms  TFLOPS/GPU={flops_per_seq/dur/1e12:.2f}  "
+               f"tokens/s/GPU={seq_len/dur:.0f}")
+        outputs = engine(**batch, use_cache=False)
 
     # bookeeping
     print(f"[{rank}] outputs: {outputs.logits.shape}", flush=True)
