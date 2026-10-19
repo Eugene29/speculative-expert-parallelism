@@ -36,8 +36,6 @@ def _run_experts(layer, expert_input):
     return out.view(num_local_experts, rows, hdim)
 
 
-# Tutel's kernels and its capacity all-reduce run outside torch.compile's graph.
-@torch._dynamo.disable
 def route(layer, x, ro):
     num_tokens = x.shape[0]
     is_postscore = layer.score_apply == "post"
