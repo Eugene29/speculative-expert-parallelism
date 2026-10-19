@@ -16,6 +16,7 @@ from transformers import AutoTokenizer, Qwen3_5MoeForCausalLM
 from pathlib import Path
 
 from utils import print0, shutdown_comm, get_rank_and_world_size
+from ep_backends import install_ep_backend
 from utils_profile import count_params, end_flops_profile, add_expert_statistics_hook, record_function, report_peak_mem, save_torch_profile, start_flops_profile, torch_profile_ctx
 
 
@@ -124,6 +125,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-pth", type=str, default="configs/qwen_ep8.json",
                         help="Path to the DeepSpeed config-pth (e.g. configs/qwen_ep4.json)")
+    parser.add_argument("--ep-backend", type=str, default="comm",
+                        help="Token exchange for AutoEP layers: comm (AutoEP default) or src/ep_<name>.py")
     # deepspeed launcher may inject --local_rank; ignore unknown args
     args, _ = parser.parse_known_args()
     return args
@@ -144,6 +147,7 @@ def main():
 
     model = load_model(model_id)
     engine = init_deepspeed(model, args.config_pth)
+    install_ep_backend(engine, args.ep_backend)
     batch = get_batch(model_id, engine.device, seq_len)
 
     with torch.inference_mode():
@@ -153,7 +157,8 @@ def main():
         engine(**batch, use_cache=False)
     
         # record_expert_routing(engine, batch)
-        # record_latency(engine, batch)
+        for _ in range(3):
+            record_latency(engine, batch)
         # run_ds_comm_profile(engine, batch)
         run_pytorch_profile(engine, batch)
         # run_ds_flops_profile(engine, batch)

@@ -1,5 +1,9 @@
 #!/bin/bash
-cd /global/cfs/cdirs/m5421/eku/speculative_expert_parallelism
+# Run from the checkout this script lives in, so each worktree runs its own code.
+cd "$(dirname "$(readlink -f "$0")")/.."
+
+EP_BACKEND=${EP_BACKEND:-comm}  # comm (AutoEP default) or src/ep_<name>.py
+CONFIG=${CONFIG:-configs/qwen_ep4.json}
 
 # NCCL + RDMA libraries.
 module load nccl/2.29.2-cu13 # provides libnccl-net.so (aws-ofi-nccl)
@@ -11,7 +15,7 @@ export FI_MR_CACHE_MONITOR=userfaultfd
 export NCCL_DEBUG=NET
 # export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT
 
-export LOGS="logs/$(date +%Y-%m-%d_%H-%M-%S)"
+export LOGS="logs/${EP_BACKEND}_$(date +%Y-%m-%d_%H-%M-%S)"
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
 export MASTER_PORT=29500
 python="/dev/shm/spec-EP/bin/python"
@@ -34,6 +38,7 @@ source ~/conda_trick.sh
 
 # Q. need --gpu-bind=none?
 srun --ntasks-per-node=4 $python -u scripts/ds_moe.py \
-    --config-pth="configs/qwen_ep4.json" \
+    --config-pth="$CONFIG" \
+    --ep-backend="$EP_BACKEND" \
     2>&1 | tee "$LOGS/run.log"
     # --config-pth="configs/qwen_ep8.json" \
