@@ -133,6 +133,8 @@ def parse_args():
                         help="Path to the DeepSpeed config-pth (e.g. configs/qwen_ep4.json)")
     parser.add_argument("--ep-backend", type=str, default="comm",
                         help="Token exchange for AutoEP layers: comm (AutoEP default) or src/ep_<name>.py")
+    parser.add_argument("--no-compile", action="store_true",
+                        help="Run eager; torch.compile drops record_function ranges inside compiled code")
     # deepspeed launcher may inject --local_rank; ignore unknown args
     args, _ = parser.parse_known_args()
     return args
@@ -158,7 +160,8 @@ def main():
 
     with torch.inference_mode():
         # compile + warmup
-        engine.compile()
+        if not args.no_compile:
+            engine.compile()
         engine(**batch, use_cache=False)
         engine(**batch, use_cache=False)
     
