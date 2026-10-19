@@ -57,8 +57,6 @@ def _run_local_experts(layer, recv_x, recv_topk_idx, recv_topk_weights, counts_p
     return partial.to(recv_x.dtype)
 
 
-# DeepEP returns Python lists and handles and syncs with the CPU, so keep it out of the graph.
-@torch._dynamo.disable
 def route(layer, x, ro):
     if x.dtype != torch.bfloat16:
         raise TypeError(f"DeepEP v1 dispatches bfloat16 only, got {x.dtype}")
