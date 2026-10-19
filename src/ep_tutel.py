@@ -28,14 +28,24 @@ CAPACITY_FACTOR = float(os.environ.get("TUTEL_CAPACITY_FACTOR", 0))
 OVERLAP_DEGREE = int(os.environ.get("TUTEL_OVERLAP_DEGREE", 1))
 
 
+# Built outside the graph: Inductor's pointless_cumsum_replacement pass crashes on the
+# grouped GEMM's cumsum over a full() with a symbolic fill (int() ... not 'Node', torch 2.14).
+@torch._dynamo.disable
+def _uniform_counts(num_local_experts, rows, device):
+    return torch.full((num_local_experts, ), rows, dtype=torch.int32, device=device)
+
+
 def _run_experts(layer, expert_input):
     """[E_local, rows, H] -> [E_local, rows, H]; every expert gets the same padded row count."""
     num_local_experts, rows, hdim = expert_input.shape
-    counts = torch.full((num_local_experts, ), rows, dtype=torch.int32, device=expert_input.device)
+    counts = _uniform_counts(num_local_experts, rows, expert_input.device)
     out = layer.experts(expert_input.reshape(-1, hdim), counts)
     return out.view(num_local_experts, rows, hdim)
 
 
+# Compiled, this route ran 2.6-3.3 s/forward vs 1.9 s eager and peaked at 36.5 of 40 GB:
+# capacity changes every layer and batch, so the padded buffers keep re-specializing.
+@torch._dynamo.disable
 def route(layer, x, ro):
     num_tokens = x.shape[0]
     is_postscore = layer.score_apply == "post"
