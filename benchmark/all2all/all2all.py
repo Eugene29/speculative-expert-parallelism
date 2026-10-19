@@ -1,11 +1,4 @@
-# function read torch files and gather them. 
-
-
-# load the tokens from 1 of the layer (load *.pt)
-# call all2all uneven varying
-# call all2all even varying (flatten it)
-# call all2all even regualr
-
+"""Benchmark of all2all in uneven and even workload."""
 import os
 import sys
 import torch
@@ -15,6 +8,10 @@ run_dir = sys.argv[1]
 layer = int(sys.argv[2])
 
 E, H = 256, 2048
+WARMUP = 3
+ITERATIONS = 5
+SCALE = 2
+
 rank = int(os.environ["SLURM_PROCID"])
 world = int(os.environ["SLURM_NTASKS"])
 local_rank = int(os.environ["SLURM_LOCALID"])
@@ -34,7 +31,7 @@ send = torch.bincount(
 )
 counts = [torch.empty_like(send) for _ in range(world)]
 dist.all_gather(counts, send)
-counts = torch.stack(counts).cpu()
+counts = torch.stack(counts).cpu() * SCALE
 
 send_splits = counts[rank].tolist()
 recv_splits = counts[:, rank].tolist()
@@ -47,27 +44,40 @@ def benchmark(name, send_splits, recv_splits):
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
 
-    # warm up
-    dist.all_to_all_single(y, x, recv_splits, send_splits)
-    
+    for _ in range(WARMUP):
+        dist.all_to_all_single(y, x, recv_splits, send_splits)
+
     dist.barrier()
     torch.cuda.synchronize()
     start.record()
-    dist.all_to_all_single(y, x, recv_splits, send_splits)
+    for _ in range(ITERATIONS):
+        dist.all_to_all_single(y, x, recv_splits, send_splits)
     end.record()
     end.synchronize()
 
-    ms = torch.tensor(start.elapsed_time(end), device=device)
+    # Bytes this rank sends to other ranks (the self-copy never hits the network).
+    row_bytes = H * x.element_size()
+    sent = (sum(send_splits) - send_splits[rank]) * row_bytes
+    # Assume every rank sends the same amount as rank 0.
+    total = sent * world
+    ms = torch.tensor(start.elapsed_time(end) / ITERATIONS, device=device)
     dist.all_reduce(ms, op=dist.ReduceOp.MAX)
 
     if rank == 0:
-        print(f"{name}: {ms.item():.3f} ms")
+        seconds = ms.item() / 1000
+        agg_gbs = total / seconds / 1e9
+        print(
+            f"{name}: {ms.item():.3f} ms | "
+            f"{total / 2**20:.1f} MiB off-rank | "
+            f"{agg_gbs:.2f} GB/s aggregate | "
+            f"{agg_gbs / world:.2f} GB/s per GPU"
+        )
 
 
 
 benchmark("uneven", send_splits, recv_splits)
 
-balanced = [tokens * top_k // world] * world
+balanced = [tokens * top_k * SCALE // world] * world
 benchmark("even", balanced, balanced)
 
 dist.destroy_process_group()
