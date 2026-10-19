@@ -6,6 +6,7 @@ Usage:
 For each run directory, sums the autoep/* ranges over all MoE layers of the profiled
 forward and reports the mean (and max) over ranks, in ms. GPU ranges span the first to
 the last kernel launched inside the CPU range, so they include GPU idle gaps within it.
+The first run is the reference for the output check (argmax agreement, max-logit diff).
 """
 
 import json
@@ -58,7 +59,24 @@ def fmt(values):
     return f"{mean(values):8.2f} ({max(values):7.2f})"
 
 
+def compare_outputs(ref_dir, run_dir):
+    import torch
+    agree, diffs = [], []
+    for ref_path in sorted(ref_dir.glob("fingerprint_rank*.pt")):
+        path = run_dir / ref_path.name
+        if not path.exists():
+            return "  output check: no fingerprint"
+        ref, cur = torch.load(ref_path), torch.load(path)
+        agree.append((ref["ids"] == cur["ids"]).float().mean().item())
+        diffs.append((ref["vals"] - cur["vals"]).abs().max().item())
+    if not agree:
+        return "  output check: reference has no fingerprint"
+    return (f"  output check vs {ref_dir.name}: argmax agreement {100 * min(agree):.2f}% (worst rank), "
+            f"max |max-logit diff| {max(diffs):.4f}")
+
+
 def main(run_dirs):
+    ref_dir = Path(run_dirs[0])
     for run_dir in map(Path, run_dirs):
         traces = sorted((run_dir / "profile").glob("trace_rank*.json"))
         if not traces:
@@ -66,6 +84,8 @@ def main(run_dirs):
             continue
         ranks = [summarize_rank(t) for t in traces]
         print(f"\n=== {run_dir}  ({len(traces)} ranks)  mean (max) over ranks, ms")
+        if run_dir != ref_dir:
+            print(compare_outputs(ref_dir, run_dir))
         lat = latencies(run_dir)
         if lat:
             print(f"  wall-clock forward, unprofiled ({len(lat)} samples): mean {mean(lat):.1f}  min {min(lat):.1f}")

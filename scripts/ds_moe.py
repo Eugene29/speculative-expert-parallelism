@@ -113,6 +113,12 @@ def run_pytorch_profile(engine, batch):
             outputs = engine(**batch, use_cache=False)
         torch.cuda.synchronize(engine.device)
     save_torch_profile(tprof, outdir=logs)
+    save_output_fingerprint(outputs)
+
+def save_output_fingerprint(outputs):
+    """Per-position argmax and max logit, to check EP backends agree without saving full logits."""
+    top = outputs.logits[0].float().max(dim=-1)
+    torch.save({"ids": top.indices.cpu(), "vals": top.values.cpu()}, logs / f"fingerprint_rank{rank}.pt")
 
 def run_ds_flops_profile(engine, batch):
     """DeepSpeed Flops profiler"""
