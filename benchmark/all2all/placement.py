@@ -5,7 +5,8 @@ slot s lives on rank s // (E // world), as in the contiguous layout the benchmar
 use. Renumbering routing ids through `slot` therefore turns any placement into the
 contiguous one.
 
-Usage: placement.py RUN_DIR (prints a table over nodes, layers and placements).
+Usage: placement.py RUN_DIR OUT_CSV (traffic table over nodes, layers, placements)
+       placement.py --save RUN_DIR LAYER NODES OUT_NPZ (slots for premptive_partition.py)
 """
 import sys
 import numpy as np
@@ -207,9 +208,24 @@ def evaluate(run_dir, layers, nodes, E=256, placements=PLACEMENTS):
     return rows
 
 
-if __name__ == "__main__":
+def save_slots(run_dir, layer, n_nodes, out, E=256, placements=PLACEMENTS):
+    """Fit every placement on all tokens of one layer and save the slots to `out`."""
+    world = n_nodes * GPUS_PER_NODE
+    ids, src, _ = load_tokens(run_dir, layer, world)
+    np.savez(out, **{name: fit(ids, src, world, E) for name, fit in placements.items()})
+
+
+def main(placements, layers):
+    """CLI shared with fixed_vertex.py."""
     import pandas as pd
-    run_dir = sys.argv[1]
-    df = pd.DataFrame(evaluate(run_dir, layers=range(0, 40), nodes=[2, 4, 8]))
-    df.to_csv(sys.argv[2] if len(sys.argv) > 2 else "placement_traffic.csv", index=False)
+    if sys.argv[1] == "--save":
+        run_dir, layer, n_nodes, out = sys.argv[2:6]
+        save_slots(run_dir, int(layer), int(n_nodes), out, placements=placements)
+        return
+    df = pd.DataFrame(evaluate(sys.argv[1], layers=layers, nodes=[2, 4, 8], placements=placements))
+    df.to_csv(sys.argv[2], index=False)
     print(df.groupby(["nodes", "split", "placement"])[["plain", "rbd", "rbd_max", "imbalance"]].mean())
+
+
+if __name__ == "__main__":
+    main(PLACEMENTS, layers=range(0, 40))

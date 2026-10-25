@@ -4,7 +4,9 @@ Bisects the experts so that few tokens need experts from both halves, then times
 the plain alltoall and X-MoE's Redundancy-Bypassing Dispatch (RBD) under each
 placement.
 
-Usage: premptive_partition.py RUN_DIR LAYER (one process per GPU under SLURM).
+Usage: premptive_partition.py RUN_DIR LAYER [SLOTS.npz] (one process per GPU under
+SLURM). With SLOTS.npz (from placement.py --save), times every placement stored in
+it instead of solving the bisection.
 """
 import os
 import sys
@@ -420,6 +422,14 @@ if __name__ == "__main__":
     shards = world // recorded
     routing = torch.load(f"{run_dir}/experts_rank{rank // shards}.pt", map_location="cpu")[layer]
     routing = routing.tensor_split(shards)[rank % shards]
+
+    if len(sys.argv) > 3:
+        # Precomputed placements: renumbering ids through slot makes them contiguous.
+        for name, slot in np.load(sys.argv[3]).items():
+            run_placement(name, torch.from_numpy(slot)[routing.long()], rank, local_group, SCALE)
+        dist.barrier()
+        dist.destroy_process_group()
+        sys.exit()
 
     # Convert routing into groups
     # Gather every rank's groups so the split is computed on the global routing
