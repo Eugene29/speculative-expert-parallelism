@@ -1,0 +1,198 @@
+salloc: Granted job allocation 60286698
+salloc: Waiting for resource configuration
+salloc: Nodes nid[200372,200384] are ready for job
+##### layer 0
+Env tarball detected.
+Copying conda env tarball into RAM...
+done.
+Extracting tar ball...
+done.
+Env staging took 56s
+=== repeat 1
+contiguous: 4.043 ms | 923.4 MiB off-rank | 239.47 GB/s aggregate | 29.93 GB/s per GPU
+contiguous + RBD: 1.692 ms | stage1 (pilots) 1.141 ms | stage2 (replicas) 0.703 ms
+  plain alltoall: 513.1 MiB inter-node, 383.7 MiB intra-node (off-rank)
+  RBD stage 1   : 127.6 MiB inter-node, 96.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 581.5 MiB intra-node (off-rank)
+kl-bisection: 4.251 ms | 915.8 MiB off-rank | 225.89 GB/s aggregate | 28.24 GB/s per GPU
+kl-bisection + RBD: 1.486 ms | stage1 (pilots) 0.931 ms | stage2 (replicas) 0.725 ms
+  plain alltoall: 511.2 MiB inter-node, 392.0 MiB intra-node (off-rank)
+  RBD stage 1   : 97.1 MiB inter-node, 72.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 628.1 MiB intra-node (off-rank)
+top-pair: 5.121 ms | 883.8 MiB off-rank | 180.98 GB/s aggregate | 22.62 GB/s per GPU
+top-pair + RBD: 1.538 ms | stage1 (pilots) 0.968 ms | stage2 (replicas) 0.673 ms
+  plain alltoall: 478.1 MiB inter-node, 409.8 MiB intra-node (off-rank)
+  RBD stage 1   : 106.9 MiB inter-node, 82.8 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 625.3 MiB intra-node (off-rank)
+hypergraph-kway: 4.179 ms | 886.1 MiB off-rank | 222.32 GB/s aggregate | 27.79 GB/s per GPU
+hypergraph-kway + RBD: 1.436 ms | stage1 (pilots) 0.834 ms | stage2 (replicas) 0.638 ms
+  plain alltoall: 511.6 MiB inter-node, 388.6 MiB intra-node (off-rank)
+  RBD stage 1   : 94.6 MiB inter-node, 72.6 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.4 MiB intra-node (off-rank)
+location-assign: 4.055 ms | 849.6 MiB off-rank | 219.68 GB/s aggregate | 27.46 GB/s per GPU
+location-assign + RBD: 1.599 ms | stage1 (pilots) 1.101 ms | stage2 (replicas) 0.691 ms
+  plain alltoall: 442.9 MiB inter-node, 436.2 MiB intra-node (off-rank)
+  RBD stage 1   : 118.5 MiB inter-node, 93.1 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 597.8 MiB intra-node (off-rank)
+fixed-vertex: 4.380 ms | 891.1 MiB off-rank | 213.34 GB/s aggregate | 26.67 GB/s per GPU
+fixed-vertex + RBD: 1.431 ms | stage1 (pilots) 0.837 ms | stage2 (replicas) 0.648 ms
+  plain alltoall: 508.7 MiB inter-node, 388.9 MiB intra-node (off-rank)
+  RBD stage 1   : 94.4 MiB inter-node, 73.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 626.6 MiB intra-node (off-rank)
+=== repeat 2
+contiguous: 4.226 ms | 923.4 MiB off-rank | 229.12 GB/s aggregate | 28.64 GB/s per GPU
+contiguous + RBD: 1.713 ms | stage1 (pilots) 1.118 ms | stage2 (replicas) 0.647 ms
+  plain alltoall: 513.1 MiB inter-node, 383.7 MiB intra-node (off-rank)
+  RBD stage 1   : 127.6 MiB inter-node, 96.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 581.5 MiB intra-node (off-rank)
+kl-bisection: 4.169 ms | 915.8 MiB off-rank | 230.35 GB/s aggregate | 28.79 GB/s per GPU
+kl-bisection + RBD: 1.472 ms | stage1 (pilots) 0.908 ms | stage2 (replicas) 0.729 ms
+  plain alltoall: 511.2 MiB inter-node, 392.0 MiB intra-node (off-rank)
+  RBD stage 1   : 97.1 MiB inter-node, 72.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 628.1 MiB intra-node (off-rank)
+top-pair: 5.946 ms | 883.8 MiB off-rank | 155.86 GB/s aggregate | 19.48 GB/s per GPU
+top-pair + RBD: 1.540 ms | stage1 (pilots) 0.968 ms | stage2 (replicas) 0.668 ms
+  plain alltoall: 478.1 MiB inter-node, 409.8 MiB intra-node (off-rank)
+  RBD stage 1   : 106.9 MiB inter-node, 82.8 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 625.3 MiB intra-node (off-rank)
+hypergraph-kway: 3.963 ms | 886.1 MiB off-rank | 234.48 GB/s aggregate | 29.31 GB/s per GPU
+hypergraph-kway + RBD: 1.394 ms | stage1 (pilots) 0.790 ms | stage2 (replicas) 0.616 ms
+  plain alltoall: 511.6 MiB inter-node, 388.6 MiB intra-node (off-rank)
+  RBD stage 1   : 94.6 MiB inter-node, 72.6 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.4 MiB intra-node (off-rank)
+location-assign: 5.142 ms | 849.6 MiB off-rank | 173.23 GB/s aggregate | 21.65 GB/s per GPU
+location-assign + RBD: 1.614 ms | stage1 (pilots) 1.111 ms | stage2 (replicas) 0.677 ms
+  plain alltoall: 442.9 MiB inter-node, 436.2 MiB intra-node (off-rank)
+  RBD stage 1   : 118.5 MiB inter-node, 93.1 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 597.8 MiB intra-node (off-rank)
+fixed-vertex: 5.501 ms | 891.1 MiB off-rank | 169.87 GB/s aggregate | 21.23 GB/s per GPU
+fixed-vertex + RBD: 1.400 ms | stage1 (pilots) 0.814 ms | stage2 (replicas) 0.665 ms
+  plain alltoall: 508.7 MiB inter-node, 388.9 MiB intra-node (off-rank)
+  RBD stage 1   : 94.4 MiB inter-node, 73.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 626.6 MiB intra-node (off-rank)
+=== repeat 3
+contiguous: 4.797 ms | 923.4 MiB off-rank | 201.83 GB/s aggregate | 25.23 GB/s per GPU
+contiguous + RBD: 1.684 ms | stage1 (pilots) 1.093 ms | stage2 (replicas) 0.711 ms
+  plain alltoall: 513.1 MiB inter-node, 383.7 MiB intra-node (off-rank)
+  RBD stage 1   : 127.6 MiB inter-node, 96.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 581.5 MiB intra-node (off-rank)
+kl-bisection: 4.302 ms | 915.8 MiB off-rank | 223.21 GB/s aggregate | 27.90 GB/s per GPU
+kl-bisection + RBD: 1.545 ms | stage1 (pilots) 0.962 ms | stage2 (replicas) 0.713 ms
+  plain alltoall: 511.2 MiB inter-node, 392.0 MiB intra-node (off-rank)
+  RBD stage 1   : 97.1 MiB inter-node, 72.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 628.1 MiB intra-node (off-rank)
+top-pair: 3.887 ms | 883.8 MiB off-rank | 238.40 GB/s aggregate | 29.80 GB/s per GPU
+top-pair + RBD: 1.526 ms | stage1 (pilots) 0.952 ms | stage2 (replicas) 0.699 ms
+  plain alltoall: 478.1 MiB inter-node, 409.8 MiB intra-node (off-rank)
+  RBD stage 1   : 106.9 MiB inter-node, 82.8 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 625.3 MiB intra-node (off-rank)
+hypergraph-kway: 4.075 ms | 886.1 MiB off-rank | 228.03 GB/s aggregate | 28.50 GB/s per GPU
+hypergraph-kway + RBD: 1.391 ms | stage1 (pilots) 0.817 ms | stage2 (replicas) 0.649 ms
+  plain alltoall: 511.6 MiB inter-node, 388.6 MiB intra-node (off-rank)
+  RBD stage 1   : 94.6 MiB inter-node, 72.6 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.4 MiB intra-node (off-rank)
+location-assign: 6.369 ms | 849.6 MiB off-rank | 139.87 GB/s aggregate | 17.48 GB/s per GPU
+location-assign + RBD: 1.671 ms | stage1 (pilots) 1.151 ms | stage2 (replicas) 0.730 ms
+  plain alltoall: 442.9 MiB inter-node, 436.2 MiB intra-node (off-rank)
+  RBD stage 1   : 118.5 MiB inter-node, 93.1 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 597.8 MiB intra-node (off-rank)
+fixed-vertex: 5.939 ms | 891.1 MiB off-rank | 157.34 GB/s aggregate | 19.67 GB/s per GPU
+fixed-vertex + RBD: 1.427 ms | stage1 (pilots) 0.832 ms | stage2 (replicas) 0.676 ms
+  plain alltoall: 508.7 MiB inter-node, 388.9 MiB intra-node (off-rank)
+  RBD stage 1   : 94.4 MiB inter-node, 73.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 626.6 MiB intra-node (off-rank)
+##### layer 20
+=== repeat 1
+contiguous: 6.319 ms | 919.7 MiB off-rank | 152.60 GB/s aggregate | 19.08 GB/s per GPU
+contiguous + RBD: 1.736 ms | stage1 (pilots) 1.180 ms | stage2 (replicas) 0.720 ms
+  plain alltoall: 477.3 MiB inter-node, 414.2 MiB intra-node (off-rank)
+  RBD stage 1   : 127.1 MiB inter-node, 97.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 589.5 MiB intra-node (off-rank)
+kl-bisection: 6.206 ms | 815.9 MiB off-rank | 137.86 GB/s aggregate | 17.23 GB/s per GPU
+kl-bisection + RBD: 1.872 ms | stage1 (pilots) 1.535 ms | stage2 (replicas) 1.069 ms
+  plain alltoall: 540.9 MiB inter-node, 363.0 MiB intra-node (off-rank)
+  RBD stage 1   : 103.2 MiB inter-node, 71.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 623.9 MiB intra-node (off-rank)
+top-pair: 4.554 ms | 880.9 MiB off-rank | 202.85 GB/s aggregate | 25.36 GB/s per GPU
+top-pair + RBD: 1.772 ms | stage1 (pilots) 1.351 ms | stage2 (replicas) 1.076 ms
+  plain alltoall: 382.5 MiB inter-node, 488.2 MiB intra-node (off-rank)
+  RBD stage 1   : 108.9 MiB inter-node, 95.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 618.2 MiB intra-node (off-rank)
+hypergraph-kway: 6.345 ms | 822.7 MiB off-rank | 135.97 GB/s aggregate | 17.00 GB/s per GPU
+hypergraph-kway + RBD: 1.867 ms | stage1 (pilots) 1.532 ms | stage2 (replicas) 1.137 ms
+  plain alltoall: 544.3 MiB inter-node, 353.4 MiB intra-node (off-rank)
+  RBD stage 1   : 103.7 MiB inter-node, 69.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.1 MiB intra-node (off-rank)
+location-assign: 6.025 ms | 814.9 MiB off-rank | 141.82 GB/s aggregate | 17.73 GB/s per GPU
+location-assign + RBD: 1.702 ms | stage1 (pilots) 1.199 ms | stage2 (replicas) 0.782 ms
+  plain alltoall: 307.4 MiB inter-node, 536.7 MiB intra-node (off-rank)
+  RBD stage 1   : 112.0 MiB inter-node, 95.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 607.1 MiB intra-node (off-rank)
+fixed-vertex: 5.168 ms | 962.2 MiB off-rank | 195.22 GB/s aggregate | 24.40 GB/s per GPU
+fixed-vertex + RBD: 1.808 ms | stage1 (pilots) 1.428 ms | stage2 (replicas) 1.064 ms
+  plain alltoall: 426.9 MiB inter-node, 462.4 MiB intra-node (off-rank)
+  RBD stage 1   : 90.5 MiB inter-node, 91.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 621.2 MiB intra-node (off-rank)
+=== repeat 2
+contiguous: 4.176 ms | 919.7 MiB off-rank | 230.96 GB/s aggregate | 28.87 GB/s per GPU
+contiguous + RBD: 1.689 ms | stage1 (pilots) 1.106 ms | stage2 (replicas) 0.747 ms
+  plain alltoall: 477.3 MiB inter-node, 414.2 MiB intra-node (off-rank)
+  RBD stage 1   : 127.1 MiB inter-node, 97.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 589.5 MiB intra-node (off-rank)
+kl-bisection: 6.862 ms | 815.9 MiB off-rank | 124.68 GB/s aggregate | 15.59 GB/s per GPU
+kl-bisection + RBD: 1.899 ms | stage1 (pilots) 1.564 ms | stage2 (replicas) 1.099 ms
+  plain alltoall: 540.9 MiB inter-node, 363.0 MiB intra-node (off-rank)
+  RBD stage 1   : 103.2 MiB inter-node, 71.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 623.9 MiB intra-node (off-rank)
+top-pair: 5.581 ms | 880.9 MiB off-rank | 165.50 GB/s aggregate | 20.69 GB/s per GPU
+top-pair + RBD: 1.711 ms | stage1 (pilots) 1.274 ms | stage2 (replicas) 0.963 ms
+  plain alltoall: 382.5 MiB inter-node, 488.2 MiB intra-node (off-rank)
+  RBD stage 1   : 108.9 MiB inter-node, 95.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 618.2 MiB intra-node (off-rank)
+hypergraph-kway: 10.178 ms | 822.7 MiB off-rank | 84.76 GB/s aggregate | 10.60 GB/s per GPU
+hypergraph-kway + RBD: 1.840 ms | stage1 (pilots) 1.471 ms | stage2 (replicas) 1.132 ms
+  plain alltoall: 544.3 MiB inter-node, 353.4 MiB intra-node (off-rank)
+  RBD stage 1   : 103.7 MiB inter-node, 69.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.1 MiB intra-node (off-rank)
+location-assign: 3.816 ms | 814.9 MiB off-rank | 223.95 GB/s aggregate | 27.99 GB/s per GPU
+location-assign + RBD: 1.631 ms | stage1 (pilots) 1.139 ms | stage2 (replicas) 0.764 ms
+  plain alltoall: 307.4 MiB inter-node, 536.7 MiB intra-node (off-rank)
+  RBD stage 1   : 112.0 MiB inter-node, 95.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 607.1 MiB intra-node (off-rank)
+fixed-vertex: 5.245 ms | 962.2 MiB off-rank | 192.36 GB/s aggregate | 24.05 GB/s per GPU
+fixed-vertex + RBD: 1.799 ms | stage1 (pilots) 1.413 ms | stage2 (replicas) 1.034 ms
+  plain alltoall: 426.9 MiB inter-node, 462.4 MiB intra-node (off-rank)
+  RBD stage 1   : 90.5 MiB inter-node, 91.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 621.2 MiB intra-node (off-rank)
+=== repeat 3
+contiguous: 4.016 ms | 919.7 MiB off-rank | 240.15 GB/s aggregate | 30.02 GB/s per GPU
+contiguous + RBD: 1.717 ms | stage1 (pilots) 1.194 ms | stage2 (replicas) 0.705 ms
+  plain alltoall: 477.3 MiB inter-node, 414.2 MiB intra-node (off-rank)
+  RBD stage 1   : 127.1 MiB inter-node, 97.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 589.5 MiB intra-node (off-rank)
+kl-bisection: 6.738 ms | 815.9 MiB off-rank | 126.97 GB/s aggregate | 15.87 GB/s per GPU
+kl-bisection + RBD: 1.842 ms | stage1 (pilots) 1.521 ms | stage2 (replicas) 1.088 ms
+  plain alltoall: 540.9 MiB inter-node, 363.0 MiB intra-node (off-rank)
+  RBD stage 1   : 103.2 MiB inter-node, 71.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 623.9 MiB intra-node (off-rank)
+top-pair: 4.447 ms | 880.9 MiB off-rank | 207.74 GB/s aggregate | 25.97 GB/s per GPU
+top-pair + RBD: 1.684 ms | stage1 (pilots) 1.254 ms | stage2 (replicas) 0.982 ms
+  plain alltoall: 382.5 MiB inter-node, 488.2 MiB intra-node (off-rank)
+  RBD stage 1   : 108.9 MiB inter-node, 95.2 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 618.2 MiB intra-node (off-rank)
+hypergraph-kway: 6.164 ms | 822.7 MiB off-rank | 139.96 GB/s aggregate | 17.50 GB/s per GPU
+hypergraph-kway + RBD: 1.827 ms | stage1 (pilots) 1.453 ms | stage2 (replicas) 1.077 ms
+  plain alltoall: 544.3 MiB inter-node, 353.4 MiB intra-node (off-rank)
+  RBD stage 1   : 103.7 MiB inter-node, 69.4 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 630.1 MiB intra-node (off-rank)
+location-assign: 3.774 ms | 814.9 MiB off-rank | 226.39 GB/s aggregate | 28.30 GB/s per GPU
+location-assign + RBD: 1.717 ms | stage1 (pilots) 1.220 ms | stage2 (replicas) 0.825 ms
+  plain alltoall: 307.4 MiB inter-node, 536.7 MiB intra-node (off-rank)
+  RBD stage 1   : 112.0 MiB inter-node, 95.5 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 607.1 MiB intra-node (off-rank)
+fixed-vertex: 6.410 ms | 962.2 MiB off-rank | 157.39 GB/s aggregate | 19.67 GB/s per GPU
+fixed-vertex + RBD: 1.780 ms | stage1 (pilots) 1.394 ms | stage2 (replicas) 1.050 ms
+  plain alltoall: 426.9 MiB inter-node, 462.4 MiB intra-node (off-rank)
+  RBD stage 1   : 90.5 MiB inter-node, 91.3 MiB intra-node (off-rank)
+  RBD stage 2   : 0.0 MiB inter-node, 621.2 MiB intra-node (off-rank)
+salloc: Relinquishing job allocation 60286698
