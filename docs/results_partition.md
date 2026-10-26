@@ -84,10 +84,18 @@ Std over the 3 runs is ≤ 0.09 ms, except a few outliers (contiguous N=4 L20 at
 Takeaways:
 - At **4 nodes, fixed-vertex is 16–26% faster than KL on RBD and top-pair is 7–15% faster.** At 2 nodes everything is
   within about ±8%. That matches the offline model, where the gap grows with node count.
-- **Time follows the bottleneck, not total bytes.** At N=2 layer 20, `fixed-vertex` cuts RBD inter-node volume
-  from 127 MiB (contiguous) to 90 MiB but is *slower* (1.80 vs 1.71 ms). The busiest node still moves 64 MiB in every
-  placement, and GPU receive imbalance rises from 1.17 to 1.59. Perlmutter has one NIC per GPU, so the busiest GPU sets
-  the pace.
+- **Offline traffic predicts stage-1 time well in 3 of the 4 configs.** Across placements, the correlation between total
+  stage-1 inter-node MiB and measured stage-1 ms is 0.95 / 0.97 / 0.96 at N=2 L0, N=4 L0 and N=4 L20.
+- **N=2 layer 20 is the exception (correlation −0.73), and contiguous is fastest there.** Every partition cuts only *one*
+  direction. The other direction stays at ~64 MiB, which is the cap: all 16384 tokens on that node need the other node
+  (fixed-vertex: node0→1 63.8, node1→0 26.7 MiB; contiguous: 63.7 / 63.4). The busiest GPU's inter-node send is also
+  16.0 MiB in every placement, so no partition shortens the critical path. That explains *no gain*, but not why the
+  partitions are *slower*: contiguous has the most per-GPU receive load. Partitions make per-GPU-pair message sizes much
+  more uneven (coefficient of variation 0.22 contiguous vs 0.30–0.45). One possible cause is that NCCL handles this
+  asymmetric pattern worse. **Not verified.**
+- **N=2 has little headroom in general.** With top-8 of 256 experts, almost every token needs both halves (99.4%
+  contiguous, 50% even after the earlier bisection). RBD stage 1 sends at most 1 row per token per remote node, so the
+  only savings come from tokens that become fully local.
 
 ## Verdict and next step
 
@@ -95,9 +103,10 @@ The top-pair idea works directionally, and token location matters, especially fo
 encode location is **fixed terminal vertices in the hypergraph**. That gives the exact objective with no heuristics, and
 it beats both top-pair and KL on traffic and on time at N ≥ 4.
 
-The next lever is to **optimize the bottleneck instead of the sum**. Balance per-GPU inter-node send/receive inside the
-swap refinement (`refine()` already evaluates exact swap deltas, so it can track the max per GPU instead), and assign
-experts to GPUs within a node by inter-node load rather than total load.
+The next lever is to **optimize the bottleneck instead of the sum**: the max per-direction and per-GPU inter-node load.
+`refine()` already evaluates exact swap deltas, so it can track the max instead. Experts could also be assigned to GPUs
+within a node by inter-node load rather than total load. Separately, it is worth a microbenchmark of NCCL alltoall on
+symmetric vs skewed split patterns to explain the N=2 layer-20 result.
 
 ## Caveats
 - One forward of one text (8 contiguous 4096-token chunks). The held-out split only shows generalization to *later
