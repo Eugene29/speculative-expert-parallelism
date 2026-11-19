@@ -258,44 +258,52 @@ def _exchange_counts(
     return counts, recv_counts
 
 
-def _send_pilot_meta(
+def _pilot_meta(
     pilot_copy: torch.Tensor,
     covered: torch.Tensor,
     node_expert: torch.Tensor,
     weights: torch.Tensor,
-    pilot_send: list[int],
-    pilot_recv: list[int],
-    ep_group: dist.ProcessGroup | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Send each pilot's node-local experts and weights to its rank. Collective.
+) -> torch.Tensor:
+    """Pack each pilot's node-local experts and weights into one int32 row.
 
-    Weights ride as int32 bits so one all2all carries both. Returns, per received
-    pilot and copy, the node-local expert (-1 if on another node) and its weight.
+    Weights ride as int32 bits so one all2all carries both.
+
+    Returns:
+        meta: [num_pilots, 2k] per copy, the node-local expert (-1 if on another
+            node), then the weight's bits.
     """
     k = covered.shape[1]
     pilot_token = pilot_copy // k
-    meta = torch.cat(
+    return torch.cat(
         [
             torch.where(covered, node_expert[pilot_token], -1).int(),
             torch.where(covered, weights[pilot_token].float(), 0.0).view(torch.int32),
         ],
         dim=1,
     )
-    meta = _all2all(meta, pilot_send, pilot_recv, ep_group)
-    return meta[:, :k], meta[:, k:].view(torch.float32)
 
 
-def _make_plan(
+def _make_plans(
     route: torch.Tensor,
     weights: torch.Tensor,
     E: int,
     gpus_per_node: int,
     ep_group: dist.ProcessGroup | None = None,
     pilot: str = "rail",
-) -> _Plan:
-    """Decide where every row goes and tell the receiving ranks. Sends no tokens.
+    degree: int = 1,
+) -> list[_Plan]:
+    """Plan degree slices of this rank's tokens at the cost of planning them once.
+
+    Slice c holds tokens num_tokens * c // degree up to num_tokens * (c + 1) //
+    degree, and its plan addresses tokens relative to the slice's first. Every slice
+    shares the count all2all, the host sync and the pilot metadata all2all, so the
+    collectives and the sync don't grow with degree; only the counts table does.
 
     Collective over ep_group, with a single host sync to read every split size.
+    Sends no tokens.
+
+    Returns:
+        plans: One plan per slice.
     """
     world, rank = dist.get_world_size(group=ep_group), dist.get_rank(group=ep_group)
     G, L = gpus_per_node, E // world
@@ -303,6 +311,7 @@ def _make_plan(
     num_tokens, k = route.shape
     device = route.device
     route = route.long()
+    bounds = [num_tokens * c // degree for c in range(degree + 1)]
 
     expert_rank = route // L
     expert_node = expert_rank // G
@@ -341,93 +350,142 @@ def _make_plan(
         unused,
     )
     slots = torch.cat([stage1.flatten(), to_pilot.flatten(), to_expert.flatten()])
-    counts, recv_counts = _exchange_counts(slots, world, C, ep_group)
+    if degree > 1:
+        # Give every slice its own C columns of each destination's row.
+        token = torch.arange(num_tokens, device=device)
+        slice_of = sum((token >= bound).long() for bound in bounds[1:-1])
+        slice_of = slice_of.repeat_interleave(k).repeat(3)
+        slots = torch.where(
+            slots < unused,
+            slots // C * (degree * C) + slice_of * C + slots % C,
+            world * degree * C,
+        )
+    counts, recv_counts = _exchange_counts(slots, world, degree * C, ep_group)
+    counts = counts.view(world, degree, C)
+    recv_counts = recv_counts.view(world, degree, C)
 
-    # Every split size in one host sync.
-    stage2_in = recv_counts[:, stage2_recv_start:].view(world, G, L).sum(dim=0)
+    # Every split size of every slice in one host sync.
+    stage2_in = recv_counts[:, :, stage2_recv_start:].view(world, degree, G, L).sum(dim=0)
     sizes = torch.cat(
         [
-            counts[:, :stage2_send_start].sum(dim=1),
-            recv_counts[:, :stage2_send_start].sum(dim=1),
-            counts[:, pilot_column],
-            recv_counts[:, pilot_column],
-            recv_counts[:, stage2_send_start:stage2_recv_start].sum(dim=0),
-            stage2_in.sum(dim=1),
-        ]
+            counts[:, :, :stage2_send_start].sum(dim=2).T,
+            recv_counts[:, :, :stage2_send_start].sum(dim=2).T,
+            counts[:, :, pilot_column].T,
+            recv_counts[:, :, pilot_column].T,
+            recv_counts[:, :, stage2_send_start:stage2_recv_start].sum(dim=0),
+            stage2_in.sum(dim=2),
+        ],
+        dim=1,
     ).tolist()
-    send1, recv1 = sizes[:world], sizes[world : 2 * world]
-    pilot_send, pilot_recv = sizes[2 * world : 3 * world], sizes[3 * world : 4 * world]
-    send2, recv2 = sizes[4 * world : 4 * world + G], sizes[4 * world + G :]
-
-    # Stage 1 send order: by destination, then expert for direct rows. Copies that
-    # a pilot covers sort to the end and aren't sent.
-    num_send1 = sum(send1)
-    stage1_key = torch.where(stage1 < unused, stage1 // C * (L + 1) + stage1 % C, unused)
-    order = stage1_key.flatten().sort(stable=True).indices
-    sent = order[:num_send1]
 
     # This node's ranks are contiguous, so its direct rows are one block of the send
     # order and of the receive buffer, with pilots on either side.
     lo, hi = node * G, (node + 1) * G
-    send_lo = sum(send1[:lo])
-    send_hi = send_lo + sum(send1[lo:hi])
-    recv_lo = sum(recv1[:lo])
-    num_direct = sum(recv1[lo:hi])
-
-    pilot_copy = torch.cat([sent[:send_lo], sent[send_hi:]])
-    copy_expert, merge_weight = _send_pilot_meta(
-        pilot_copy,
-        same.view(-1, k)[pilot_copy],
-        (expert_rank % G) * L + local_expert,
-        weights,
-        pilot_send,
-        pilot_recv,
-        ep_group,
-    )
-
-    # Received pilots skip over the direct block in the stage 1 buffer.
-    num_pilots = sum(pilot_recv)
-    pilot_row = torch.arange(num_pilots, device=device)
-    pilot_row = pilot_row + num_direct * (pilot_row >= recv_lo)
-
-    # Stage 2 send order: by node-local expert, which sorts by destination and then
-    # by expert, as the receivers' counts expect. Empty slots sort to the end.
-    num_send2 = sum(send2)
-    stage2_key = torch.where(copy_expert >= 0, copy_expert, G * L).flatten()
-    order2 = stage2_key.sort(stable=True).indices[:num_send2]
-    send2_row = pilot_row[order2 // k]
-    merge_index = torch.full((num_pilots * k,), -1, dtype=torch.long, device=device)
-    merge_index[order2] = torch.arange(num_send2, device=device)
-
-    expert_ids = torch.cat(
-        [
-            _expert_ids(recv_counts[lo:hi, :L], rank * L, num_direct),
-            _expert_ids(stage2_in, rank * L, sum(recv2)),
-        ]
-    )
-
-    # Each copy's row in the returned stage 1 buffer, which keeps the send order.
-    position = torch.empty_like(order)
-    position[order] = torch.arange(order.numel(), device=device)
-    position = position.view(num_tokens, k)
-    final_index = torch.where(position < num_send1, position, -1)
+    node_expert = (expert_rank % G) * L + local_expert
     final_weight = torch.where(direct, weights.float(), is_pilot.float())
+    drafts, metas, to_rank, pilot_sends, pilot_recvs = [], [], [], [], []
+    for c, (a, b) in enumerate(zip(bounds, bounds[1:])):
+        send1, recv1 = sizes[c][:world], sizes[c][world : 2 * world]
+        pilot_send, pilot_recv = sizes[c][2 * world : 3 * world], sizes[c][3 * world : 4 * world]
+        send2, recv2 = sizes[c][4 * world : 4 * world + G], sizes[c][4 * world + G :]
 
-    return _Plan(
-        send1_token=sent // k,
-        send1=send1,
-        recv1=recv1,
-        direct=(recv_lo, recv_lo + num_direct),
-        send2_row=send2_row,
-        send2=send2,
-        recv2=recv2,
-        expert_ids=expert_ids,
-        merge_index=merge_index.view(num_pilots, k),
-        merge_weight=merge_weight,
-        pilot_row=pilot_row,
-        final_index=final_index,
-        final_weight=final_weight,
-    )
+        # Stage 1 send order: by destination, then expert for direct rows. Copies that
+        # a pilot covers sort to the end and aren't sent.
+        num_send1 = sum(send1)
+        key = stage1[a:b]
+        key = torch.where(key < unused, key // C * (L + 1) + key % C, unused)
+        order = key.flatten().sort(stable=True).indices
+        sent = order[:num_send1]
+        send_lo = sum(send1[:lo])
+        send_hi = send_lo + sum(send1[lo:hi])
+        pilot_copy = torch.cat([sent[:send_lo], sent[send_hi:]])
+        metas.append(_pilot_meta(pilot_copy, same[a:b].reshape(-1, k)[pilot_copy],
+                                 node_expert[a:b], weights[a:b]))
+        to_rank.append(pilot_rank[a:b].flatten()[pilot_copy])
+        pilot_sends.append(pilot_send)
+        pilot_recvs.append(pilot_recv)
+        drafts.append((order, sent, send1, recv1, send2, recv2))
+
+    # One all2all carries every slice's pilot metadata, blocked by rank and, inside a
+    # rank's block, by slice. Both reorders use counts already on the GPU, so they add
+    # no host sync.
+    meta = torch.cat(metas)
+    if degree > 1:
+        meta = meta[torch.cat(to_rank).sort(stable=True).indices]
+    meta = _all2all(meta, [sum(s) for s in zip(*pilot_sends)], [sum(r) for r in zip(*pilot_recvs)],
+                    ep_group)
+    if degree > 1:
+        slice_of = torch.arange(degree, device=device).repeat(world).repeat_interleave(
+            recv_counts[:, :, pilot_column].flatten(), output_size=meta.shape[0])
+        meta = meta[slice_of.sort(stable=True).indices]
+
+    plans, meta_start = [], 0
+    for c, (a, b) in enumerate(zip(bounds, bounds[1:])):
+        order, sent, send1, recv1, send2, recv2 = drafts[c]
+        num_send1, num_pilots = sum(send1), sum(pilot_recvs[c])
+        recv_lo = sum(recv1[:lo])
+        num_direct = sum(recv1[lo:hi])
+        copy_expert = meta[meta_start : meta_start + num_pilots, :k]
+        merge_weight = meta[meta_start : meta_start + num_pilots, k:].view(torch.float32)
+        meta_start += num_pilots
+
+        # Received pilots skip over the direct block in the stage 1 buffer.
+        pilot_row = torch.arange(num_pilots, device=device)
+        pilot_row = pilot_row + num_direct * (pilot_row >= recv_lo)
+
+        # Stage 2 send order: by node-local expert, which sorts by destination and then
+        # by expert, as the receivers' counts expect. Empty slots sort to the end.
+        num_send2 = sum(send2)
+        stage2_key = torch.where(copy_expert >= 0, copy_expert, G * L).flatten()
+        order2 = stage2_key.sort(stable=True).indices[:num_send2]
+        send2_row = pilot_row[order2 // k]
+        merge_index = torch.full((num_pilots * k,), -1, dtype=torch.long, device=device)
+        merge_index[order2] = torch.arange(num_send2, device=device)
+
+        expert_ids = torch.cat(
+            [
+                _expert_ids(recv_counts[lo:hi, c, :L], rank * L, num_direct),
+                _expert_ids(stage2_in[c], rank * L, sum(recv2)),
+            ]
+        )
+
+        # Each copy's row in the returned stage 1 buffer, which keeps the send order.
+        position = torch.empty_like(order)
+        position[order] = torch.arange(order.numel(), device=device)
+        position = position.view(b - a, k)
+        final_index = torch.where(position < num_send1, position, -1)
+
+        plans.append(_Plan(
+            send1_token=sent // k,
+            send1=send1,
+            recv1=recv1,
+            direct=(recv_lo, recv_lo + num_direct),
+            send2_row=send2_row,
+            send2=send2,
+            recv2=recv2,
+            expert_ids=expert_ids,
+            merge_index=merge_index.view(num_pilots, k),
+            merge_weight=merge_weight,
+            pilot_row=pilot_row,
+            final_index=final_index,
+            final_weight=final_weight[a:b],
+        ))
+    return plans
+
+
+def _make_plan(
+    route: torch.Tensor,
+    weights: torch.Tensor,
+    E: int,
+    gpus_per_node: int,
+    ep_group: dist.ProcessGroup | None = None,
+    pilot: str = "rail",
+) -> _Plan:
+    """Decide where every row goes and tell the receiving ranks. Sends no tokens.
+
+    Collective over ep_group, with a single host sync to read every split size.
+    """
+    return _make_plans(route, weights, E, gpus_per_node, ep_group, pilot)[0]
 
 
 def _dispatch(
