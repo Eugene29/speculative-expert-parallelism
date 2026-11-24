@@ -33,6 +33,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.multiprocessing as mp
 from scipy.optimize import linprog
 from scipy.sparse import coo_matrix
 
@@ -376,6 +377,42 @@ def deal(node_of: torch.Tensor, load: torch.Tensor, nodes: int) -> torch.Tensor:
     return seat
 
 
+def place_layer(
+    route: torch.Tensor,
+    home: torch.Tensor,
+    E: int,
+    nodes: int,
+    caps: list[float],
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Fit one layer's placement per load cap to its routing.
+
+    Returns:
+        seats: [E] seat of every expert per placement. "ranks" keeps the experts on
+            their nodes and only deals them to the ranks by load, which separates
+            that effect from the swaps'.
+        totals: Per placement, and for the contiguous one: the pilots, what the
+            busiest node receives, and what the busiest rank's experts get.
+    """
+    torch.set_num_threads(4)
+    contiguous = torch.arange(E, device=route.device) // (E // nodes)
+    elsewhere = torch.arange(nodes, device=route.device) != home[:, None]
+    load = torch.bincount(route.flatten(), minlength=E).float()
+    fits = {"contiguous": contiguous, "ranks": contiguous}
+    for cap in caps:
+        search = Swaps(route, home, contiguous, nodes, cap)
+        search.descend()
+        fits[f"swaps{cap:g}"] = search.node_of
+    seats, totals = {}, {}
+    for name, node_of in fits.items():
+        seat = torch.arange(E, device=route.device) if name == "contiguous" else deal(node_of, load, nodes)
+        received = ((visits(route, node_of, nodes) > 0) & elsewhere).sum(dim=0)
+        rank_load = torch.zeros(nodes * G).index_add_(0, (seat // (E // (nodes * G))).cpu(), load.cpu())
+        totals[name] = torch.tensor([received.sum(), received.max(), rank_load.max()]).float()
+        seats[name] = seat.cpu()
+    del seats["contiguous"]
+    return seats, totals
+
+
 def placements(
     routing: torch.Tensor,
     home: torch.Tensor,
@@ -387,37 +424,23 @@ def placements(
 
     Prints, per placement and over all layers: the pilots, what the busiest node
     receives and what the busiest rank's experts get, each as a share of the
-    contiguous placement's.
+    contiguous placement's. On the CPU the layers are fit by 8 processes.
 
     Returns:
-        seats: [layers, E] seat of every expert per placement. "ranks" keeps the
-            experts on their nodes and only deals them to the ranks by load, which
-            separates that effect from the swaps'.
+        seats: [layers, E] seat of every expert per placement.
     """
-    device = home.device
-    contiguous = torch.arange(E, device=device) // (E // nodes)
-    elsewhere = torch.arange(nodes, device=device) != home[:, None]
-    seats = {name: [] for name in ["ranks"] + [f"swaps{cap:g}" for cap in caps]}
-    totals = {name: torch.zeros(3) for name in ["contiguous", *seats]}
-    for route in routing:
-        route = route.flatten(0, 1).to(device)
-        load = torch.bincount(route.flatten(), minlength=E).float()
-        fits = {"contiguous": contiguous, "ranks": contiguous}
-        for cap in caps:
-            search = Swaps(route, home, contiguous, nodes, cap)
-            search.descend()
-            fits[f"swaps{cap:g}"] = search.node_of
-        for name, node_of in fits.items():
-            seat = torch.arange(E, device=device) if name == "contiguous" else deal(node_of, load, nodes)
-            received = ((visits(route, node_of, nodes) > 0) & elsewhere).sum(dim=0)
-            rank_load = torch.zeros(nodes * G, device=device).index_add_(0, seat // (E // (nodes * G)), load)
-            totals[name] += torch.tensor([received.sum(), received.max(), rank_load.max()])
-            if name in seats:
-                seats[name].append(seat.cpu())
+    jobs = [(route.flatten(0, 1).to(home.device), home, E, nodes, caps) for route in routing]
+    if home.is_cuda:
+        fits = [place_layer(*job) for job in jobs]
+    else:
+        with mp.get_context("spawn").Pool(8) as pool:
+            fits = pool.starmap(place_layer, jobs)
     print("| placement | pilots | busiest node receives | busiest rank's load |\n|---|---|---|---|")
-    for name, total in totals.items():
-        print(f"| {name} | " + " | ".join(f"{x:.1%}" for x in total / totals["contiguous"]) + " |")
-    return {name: torch.stack(seat) for name, seat in seats.items()}
+    base = sum(totals["contiguous"] for _, totals in fits)
+    for name in fits[0][1]:
+        total = sum(totals[name] for _, totals in fits)
+        print(f"| {name} | " + " | ".join(f"{x:.1%}" for x in total / base) + " |")
+    return {name: torch.stack([seats[name] for seats, _ in fits]) for name in fits[0][0]}
 
 
 if __name__ == "__main__":
@@ -438,10 +461,11 @@ if __name__ == "__main__":
     parser.add_argument("--caps", type=float, nargs="+", default=[float("inf"), 1.2, 1.05])
     parser.add_argument("--cap", type=float, default=float("inf"),
                         help="Most load a node may get in a held-out fit, as a multiple of the mean")
+    parser.add_argument("--device", help="cuda or cpu. A busy shared GPU is slower than the CPU here")
     parser.add_argument("--out", type=Path, help="Write every layer's row as JSON")
     args = parser.parse_args()
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     routing = load_routing(args.run_dir, "experts")
     ranks, T = routing.shape[1:3]
     home = (torch.arange(ranks * T) // T * args.nodes // ranks).to(device)
