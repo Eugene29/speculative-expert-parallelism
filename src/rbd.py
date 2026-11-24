@@ -19,12 +19,14 @@ rbd_combine_dispatch() is a plan and five stages:
     5. final_merge: the source rank scales the same-node outputs and sums each
        token's rows.
 
-The plan is three Triton kernels. make_plan() runs _plan_kernel over this rank's
+The plan is five Triton kernels. make_plan() runs _plan_kernel over this rank's
 tokens: it classifies every copy, counts the rows of both stages per destination, and
 gives every stage 1 row its place among the rows of its bucket, all with atomic adds.
-The ranks exchange the counts in one small all2all, and one host sync reads every
-split size, which NCCL needs before it can receive. _group_kernel then orders the rows
-this rank's experts will get by expert, so the experts need no sort. A stage 1 row is
+The ranks exchange the counts in one small all2all. _layout_kernel turns the counts
+into every split size and prefix sum, _place_kernel gives every stage 1 row its place
+in the send buffer, and one host sync reads the split sizes, which NCCL needs before
+it can receive. _group_kernel then orders the rows this rank's experts will get by
+expert, so the experts need no sort. A stage 1 row is
 its token followed by the token's routing and weights, the metadata, so a pilot's rank
 reads from the row itself which experts to copy it to: stage2_dispatch() runs
 _fanout_kernel over the pilots that arrived. Expert ids are never sent. Rows of one
@@ -43,7 +45,6 @@ Usage:
     python -m pytest tests/test_rbd.py -v
 """
 from collections.abc import Callable
-from functools import cache
 from typing import NamedTuple
 
 import torch
@@ -164,6 +165,92 @@ def _plan_kernel(
 
 
 @triton.jit
+def _layout_kernel(
+    counts,  # [W, C] int64 rows this rank causes, per (destination rank, column)
+    arrived,  # [W, C] int64 rows every rank causes at this one, per (source rank, column)
+    start,  # [W * C + 1] int64 out: first stage 1 row of each bucket; -1 in the spare
+    sizes,  # [2W + 2G] int64 out: send1, recv1, send2, recv2
+    runs,  # [2 * G * L] int64 out: rows per (part, rank of the node, expert), for _group_kernel
+    send2_start,  # [G * L] int64 out: first stage 2 row sent for each expert of this node
+    lo,  # first rank of this node
+    W,
+    G,
+    L,
+    C,
+    LANES: tl.constexpr,
+    WP: tl.constexpr,
+    CP: tl.constexpr,
+    QP: tl.constexpr,
+):
+    """Turn the count tables into every split size and every prefix sum. One program.
+
+    A stage 1 bucket starts where the buckets before it in sending order end. One
+    lane: by rank, a rank's experts and then its pilots. Two lanes: every rank's
+    pilots, then every rank's experts.
+    """
+    r = tl.arange(0, WP)[:, None]
+    c = tl.arange(0, CP)[None, :]
+    table = (r < W) & (c < C)
+    sent = tl.load(counts + r * C + c, mask=table, other=0)
+    got = tl.load(arrived + r * C + c, mask=table, other=0)
+    stage1 = table & (c <= L)
+
+    # Stage 1: a rank's row of the table is its experts' direct rows, then its pilots.
+    sent1 = tl.where(stage1, sent, 0)
+    before = tl.cumsum(sent1, axis=1) - sent1  # rows of the rank's earlier buckets
+    send1 = tl.sum(sent1, axis=1)
+    pilots = tl.sum(tl.where(c == L, sent1, 0), axis=1)
+    if LANES == 2:
+        direct = send1 - pilots
+        first = tl.sum(pilots) + tl.cumsum(direct, axis=0) - direct
+        at = tl.where(c == L, (tl.cumsum(pilots, axis=0) - pilots)[:, None], first[:, None] + before)
+    else:
+        at = (tl.cumsum(send1, axis=0) - send1)[:, None] + before
+    tl.store(start + r * C + c, at, mask=stage1)
+    tl.store(start + W * C, -1)
+    w = tl.arange(0, WP)
+    tl.store(sizes + w, send1, mask=w < W)
+    tl.store(sizes + W + w, tl.sum(tl.where(stage1, got, 0), axis=1), mask=w < W)
+
+    # Stage 2: a column summed over the source ranks is the rows of one (rank of this
+    # node, expert), first those this rank forwards and then those it receives.
+    col = tl.arange(0, CP)
+    both = tl.sum(got, axis=0)
+    q = (col - L - 1) // L
+    stage2 = (col > L) & (col < C)
+    group = tl.arange(0, QP)[:, None]
+    per_rank = tl.sum(tl.where(stage2[None, :] & (q[None, :] == group), both[None, :], 0), axis=1)
+    tl.store(sizes + 2 * W + tl.arange(0, QP), per_rank, mask=tl.arange(0, QP) < 2 * G)
+    forward = tl.where(stage2 & (q < G), both, 0)
+    tl.store(send2_start + col - L - 1, tl.cumsum(forward, axis=0) - forward, mask=stage2 & (q < G))
+
+    # The runs of rows this rank's experts get: direct rows by source rank, then stage 2 rows.
+    tl.store(runs + (r - lo) * L + c, got, mask=(r >= lo) & (r < lo + G) & (c < L))
+    tl.store(runs + col - L - 1, both, mask=stage2 & (q >= G))
+
+
+@triton.jit
+def _place_kernel(
+    bucket,  # [T, K] int64 from _plan_kernel
+    slot,  # [T, K] int64 from _plan_kernel
+    start,  # [W * C + 1] int64 from _layout_kernel
+    final_index,  # [T, K] int64 out: stage 1 row of each copy, or -1 if it sends none
+    send1_token,  # [rows sent] int64 out: token of each stage 1 row
+    T,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Give every stage 1 row of BLOCK tokens its place: its bucket's start plus its slot."""
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = t < T
+    for j in tl.static_range(K):
+        b = tl.load(bucket + t * K + j, mask=live, other=0)
+        row = tl.load(start + b, mask=live, other=-1) + tl.load(slot + t * K + j, mask=live, other=0)
+        tl.store(final_index + t * K + j, row, mask=live)
+        tl.store(send1_token + row, t.to(tl.int64), mask=live & (row >= 0))
+
+
+@triton.jit
 def _group_kernel(
     runs,  # [2 * G * L] int64 rows per (part, rank of the node, expert); the parts are direct and stage 2
     order,  # [num_inputs] int64 out: received row of each row, by part and then expert
@@ -233,28 +320,6 @@ def _fanout_kernel(
         tl.store(merge_weight + p * K + j, bits.to(tl.float32, bitcast=True), mask=live)
 
 
-@cache
-def _bucket_order(
-    world: int,
-    experts_per_rank: int,
-    count_columns: int,
-    lanes: int,
-    device: torch.device,
-) -> torch.Tensor:
-    """List the stage 1 buckets, as entries of the counts, in sending order. Cached.
-
-    Returns:
-        order: [W * (L + 1)] One lane: by rank, a rank's experts and then its pilots.
-            Two lanes: every rank's pilots, then every rank's experts.
-    """
-    first = torch.arange(world, device=device).unsqueeze(1) * count_columns
-    experts = first + torch.arange(experts_per_rank, device=device)
-    pilots = first + experts_per_rank
-    if lanes == 2:
-        return torch.cat([pilots.flatten(), experts.flatten()])
-    return torch.cat([experts, pilots], dim=1).flatten()
-
-
 def make_plan(
     route: torch.Tensor,
     weights: torch.Tensor,
@@ -266,9 +331,10 @@ def make_plan(
 ) -> Plan:
     """Plan a layer's round trip. Collective over ep_group; sends no tokens.
 
-    One kernel over the tokens, one exchange of counts, one host sync, and one kernel
-    over the runs of rows this rank's experts get. The arguments are those of
-    rbd_combine_dispatch().
+    A kernel over the tokens, the exchange of counts, one program that turns the
+    counts into every size and prefix sum, a kernel that places the stage 1 rows, the
+    one host sync, and a kernel over the runs of rows this rank's experts get. The
+    arguments are those of rbd_combine_dispatch().
 
     Args:
         lanes: 1 orders the stage 1 rows by destination rank, for one all2all over
@@ -298,34 +364,32 @@ def make_plan(
     with record_function("comm/both"):
         dist.all_to_all_single(arrived, counts, group=ep_group)
 
-    # A stage 1 row's place: where its bucket starts in the sending order, plus its
-    # slot. A copy that sends no row gets -1, which also parks its token in the spare
-    # last entry of send1_token.
-    order = _bucket_order(world, L, C, lanes, device)
-    rows = counts.flatten()[order]
-    start = bucket.new_full((world * C + 1,), -1)
-    start[order] = rows.cumsum(0) - rows
-    final_index = start[bucket] + slot
-    send1_token = bucket.new_empty(T * k + 1)
-    send1_token[final_index.flatten()] = torch.arange(T * k, device=device) // k
-
-    # The one host sync: every split size. stage2 is [2G, L]: the rows this rank
-    # forwards to each rank of its node, then the rows it gets from each, per expert.
+    # Every prefix sum and split size in one program, then every stage 1 row's place.
     lo = rank // G * G
-    stage2 = arrived[:, L + 1 :].view(world, 2 * G, L).sum(dim=0)
-    sizes = torch.cat(
-        [counts[:, : L + 1].sum(dim=1), arrived[:, : L + 1].sum(dim=1), stage2.sum(dim=1)]
-    ).tolist()
+    start = bucket.new_empty(world * C + 1)
+    sizes = bucket.new_empty(2 * world + 2 * G)
+    runs, send2_start = bucket.new_empty(2 * G * L), bucket.new_empty(G * L)
+    final_index, send1_token = torch.empty_like(bucket), bucket.new_empty(T * k)
+    _layout_kernel[(1,)](
+        counts, arrived, start, sizes, runs, send2_start, lo, world, G, L, C, LANES=lanes,
+        WP=triton.next_power_of_2(world), CP=triton.next_power_of_2(C),
+        QP=triton.next_power_of_2(2 * G),
+    )
+    if T:
+        _place_kernel[(triton.cdiv(T, _BLOCK),)](
+            bucket, slot, start, final_index, send1_token, T, K=k, BLOCK=_BLOCK
+        )
+
+    # The one host sync: every split size, which NCCL needs before it can receive.
+    sizes = sizes.tolist()
     send1, recv1 = sizes[:world], sizes[world : 2 * world]
     send2, recv2 = sizes[2 * world : 2 * world + G], sizes[2 * world + G :]
     num_direct = sum(recv1[lo : lo + G])
     num_pilots = sum(recv1) - num_direct
     first_direct = num_pilots if lanes == 2 else sum(recv1[:lo])
     pilot_row = torch.arange(num_pilots, device=device)
-    forward = stage2[:G].flatten()
 
     # Order the rows the experts get by expert: the direct rows, then the stage 2 rows.
-    runs = torch.cat([arrived[lo : lo + G, :L], stage2[G:]]).flatten()
     grouped = bucket.new_empty((3, num_direct + sum(recv2)))
     _group_kernel[(2 * G * L,)](
         runs, grouped[0], grouped[1], grouped[2], first_direct, num_direct, rank * L, G, L,
@@ -339,7 +403,7 @@ def make_plan(
         pilot_row=pilot_row + num_direct * (pilot_row >= first_direct),
         send2=send2,
         recv2=recv2,
-        send2_start=forward.cumsum(0) - forward,
+        send2_start=send2_start,
         first_expert=lo * L,
         direct_order=grouped[0, :num_direct],
         direct_place=grouped[1, :num_direct],
