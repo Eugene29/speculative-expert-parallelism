@@ -47,7 +47,7 @@ Imports point one way: each layer imports only from the layers above it in this 
 |---|---|---|
 | `src/ops.py` | Operations shared by the algorithms. | `all2all`, `all2all_async`, `gather_sum` |
 | `src/plain.py` | The plain reference. | `plain_combine_dispatch` |
-| `src/rbd.py` | RBD: the plan, as three Triton kernels, and the five stages. GPU only. | `Plan`, `Merge`, `Expert`, `make_plan`, `with_meta`, `stage1_dispatch`, `run_direct`, `stage2_dispatch`, `run_experts`, `stage2_combine`, `stage1_combine`, `final_merge`, `rbd_combine_dispatch`, `PILOT_RULES` |
+| `src/rbd.py` | RBD: the plan, as five Triton kernels, and the five stages. GPU only. | `Plan`, `Merge`, `Expert`, `make_plan`, `with_meta`, `stage1_dispatch`, `run_direct`, `stage2_dispatch`, `run_experts`, `stage2_combine`, `stage1_combine`, `final_merge`, `rbd_combine_dispatch`, `PILOT_RULES` |
 | `src/replicas.py` | Replicas of experts on other nodes: choosing them, routing to them, and rewriting a routing so the dispatch functions use them. | `RULES`, `choose_replicas`, `serving_node`, `replica_ids`, `relabel`, `inter_node_rows` |
 | `benchmark/utils.py` | Launch, recorded routing, inputs, timing. | `init_dist`, `check_node_layout`, `load_routing`, `load_sample`, `expert_counts`, `make_inputs`, `time_ms` |
 | `src/two_lane.py` | RBD with stage 1 in two lanes, and optionally the direct rows' experts under the network lane. | `two_lane_rbd_combine_dispatch` |

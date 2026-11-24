@@ -13,8 +13,8 @@ move the rows.
 
 The plan follows DeepEP's: a layout computed where the tokens are, and rows that carry
 what their receiver must know. The only planning communication is the count exchange
-that NCCL needs before it can receive. The plan is GPU only: it is three Triton
-kernels, two in `make_plan` and one on the pilot rank.
+that NCCL needs before it can receive. The plan is GPU only: it is five Triton
+kernels, four in `make_plan` and one on the pilot rank.
 
 `make_plan` is the source rank's half. No token data moves.
 
@@ -22,9 +22,10 @@ kernels, two in `make_plan` and one on the pilot rank.
 |---|---|---|
 | 1. `_plan_kernel` | One program per 128 tokens. For every copy: whether it is direct, and if not, whether it is its node's pilot and which rank receives that pilot. An atomic add counts the row in its bucket and returns the row's slot there. Two more count the copy for stage 2. The kernel also writes every token's metadata and combine weights. | None. |
 | 2. Exchange counts | The ranks exchange the count table, one row per destination rank. | All2all 1, small. |
-| 3. Place the rows | A bucket's first row is a prefix sum over the buckets in sending order. A stage 1 row's place is its bucket's start plus its slot. | None. |
-| 4. Read sizes | Every split size is read from the GPU at once. | The only host sync. |
-| 5. `_group_kernel` | One program per run of rows this rank's experts get. It orders the direct rows by expert, and the stage 2 rows by expert, and writes each row's place in that order and the expert ids. | None. |
+| 3. `_layout_kernel` | One program. From the two count tables it writes every split size, the first row of every bucket (a prefix sum over the buckets in sending order), the first stage 2 row of every expert, and the runs of rows step 6 groups. | None. |
+| 4. `_place_kernel` | One program per 128 tokens. A stage 1 row's place is its bucket's start plus its slot. | None. |
+| 5. Read sizes | Every split size is read from the GPU at once. | The only host sync. |
+| 6. `_group_kernel` | One program per run of rows this rank's experts get. It orders the direct rows by expert, and the stage 2 rows by expert, and writes each row's place in that order and the expert ids. | None. |
 
 The pilot rank's half is `_fan_out`, inside `stage2_dispatch`. A pilot's metadata names
 all of its token's experts; the ones on this node are the copies of stage 2.
@@ -47,10 +48,11 @@ Notes:
   source rank, applies them to remote copies. M is `8k` bytes in the tokens' dtype: 40
   columns for bf16 at k = 10, 1% of a 4096-wide row. Direct rows carry them unused.
 - **Lanes.** `make_plan(lanes=2)` only changes the sending order of the buckets:
-  every rank's pilots first, then every rank's direct rows.
+  every rank's pilots first, then every rank's direct rows. `_layout_kernel` knows
+  both orders.
 - **Grouping.** A part's rows arrive by source rank and then expert, so the rows of
   one (rank, expert) are a run, and the count exchange already gave this rank the
-  length of every run. Step 5 moves whole runs: a part's rows are by expert and then
+  length of every run. Step 6 moves whole runs: a part's rows are by expert and then
   rank afterwards. The experts then need no sort, which in DeepSpeed's hook is a
   gather and a scatter of every row (39 ms of a 798 ms forward on the 400B model).
 - **What bounds it.** On one A100 at the 400B layer shape the token kernel takes
@@ -107,7 +109,7 @@ Things worth knowing:
   weight 1.
 - **The weighted sums use `gather_sum`** from `src/ops.py`: a Triton kernel on GPU,
   plain PyTorch on CPU and for float64, which the tests use.
-- **Cost of one call.** One small planning all2all, one host sync, three plan
+- **Cost of one call.** One small planning all2all, one host sync, five plan
   kernels, two expert calls, and four data all2alls: two over the EP group and two
   inside the node.
 

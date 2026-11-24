@@ -23,6 +23,7 @@ Usage:
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --out LOGS/bound_4n.json
     python -m benchmark.prefetch_bound LOGS/model --nodes 2 --layers 0 10 20 --lp
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --held-out --cap 1.05
+    python -m benchmark.prefetch_bound LOGS/model --nodes 4 --held-out --fit-on history
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --placements LOGS/placements.pt
     PYTHONPATH=/pscratch/sd/e/eku/pylibs:. python -m benchmark.prefetch_bound LOGS/model --partition
 """
@@ -37,6 +38,16 @@ from scipy.sparse import coo_matrix
 
 G = 4
 GUESTS = (1, 2, 3, 4, 8, 16)  # per rank
+
+
+def load_routing(run_dir: Path, name: str) -> torch.Tensor:
+    """Read a recording of every rank.
+
+    Returns:
+        routing: [layers, ranks, num_tokens, k] experts of every token.
+    """
+    files = sorted(run_dir.glob(f"{name}_rank*.pt"), key=lambda f: int(f.stem.split("rank")[1]))
+    return torch.stack([torch.load(f).long() for f in files], dim=1)
 
 
 def visits(route: torch.Tensor, node_of: torch.Tensor, nodes: int) -> torch.Tensor:
@@ -295,47 +306,48 @@ def layer_bounds(
 
 
 def held_out(
-    route: torch.Tensor,
-    home: torch.Tensor,
-    rank: torch.Tensor,
+    fit: tuple[torch.Tensor, torch.Tensor],
+    scored: tuple[torch.Tensor, torch.Tensor],
     E: int,
     nodes: int,
     seeds: int,
     cap: float,
 ) -> dict[str, float]:
-    """Fit a placement on half of every node's ranks and score it on the other half.
+    """Fit a placement to one set of tokens and score it on another.
+
+    Args:
+        fit: The [num_tokens, k] routing and [num_tokens] nodes the placement is fit to.
+        scored: The same for the tokens it is scored on.
 
     Returns:
-        row: Shares of the contiguous placement's value on the scored tokens.
+        row: Shares of the contiguous placement's value.
             fit: pilots on the tokens the placement was fit to.
-            scored: pilots on the other ranks' tokens, which are other text.
+            scored: pilots on the scored tokens.
             any node: nodes a scored token's experts are on, which is what it would
                 send from a node chosen at random. It leaves out what the placement
                 learned about which node a token is on.
-            load: copies the busiest node's experts get, as a multiple of the mean.
-            receiver: pilots the busiest node receives, as a share of what the busiest
-                node receives under the contiguous placement. An all2all is as slow
-                as its busiest link.
+            load: copies the busiest node's experts get from the scored tokens, as a
+                multiple of the mean.
+            receiver: pilots the busiest node receives from the scored tokens, as a
+                share of what the busiest node receives under the contiguous
+                placement. An all2all is as slow as its busiest link.
     """
-    fit = rank % G < G // 2
+    route, home = scored
     contiguous = torch.arange(E, device=route.device) // (E // nodes)
-    search = Swaps(route[fit], home[fit], contiguous, nodes, cap)
+    search = Swaps(*fit, contiguous, nodes, cap)
     before = search.total
     search.descend()
     best, best_total = search.node_of, search.total
     for seed in range(seeds):
-        refined = Swaps(route[fit], home[fit], partition(route[fit], home[fit], E, nodes, seed), nodes, cap)
+        refined = Swaps(*fit, partition(*fit, E, nodes, seed), nodes, cap)
         refined.descend()
         if refined.total < best_total:
             best, best_total = refined.node_of, refined.total
 
-    away = torch.arange(nodes, device=route.device) != home[~fit, None]
-    cnt, cnt0 = visits(route[~fit], best, nodes), visits(route[~fit], contiguous, nodes)
-    everyone, everyone0 = visits(route, best, nodes), visits(route, contiguous, nodes)
-    elsewhere = torch.arange(nodes, device=route.device) != home[:, None]
-    received = ((everyone > 0) & elsewhere).sum(dim=0).float()
-    received0 = ((everyone0 > 0) & elsewhere).sum(dim=0).float()
-    load = everyone.sum(dim=0).float()
+    away = torch.arange(nodes, device=route.device) != home[:, None]
+    cnt, cnt0 = visits(route, best, nodes), visits(route, contiguous, nodes)
+    received, received0 = ((cnt > 0) & away).sum(dim=0).float(), ((cnt0 > 0) & away).sum(dim=0).float()
+    load = cnt.sum(dim=0).float()
     return {
         "fit": best_total / before,
         "scored": pilots(cnt, away) / pilots(cnt0, away),
@@ -418,6 +430,9 @@ if __name__ == "__main__":
     parser.add_argument("--partition", type=int, default=0, metavar="SEEDS", help="Mt-KaHyPar runs per layer")
     parser.add_argument("--held-out", action="store_true",
                         help="Fit placements on half of every node's ranks and score them on the rest")
+    parser.add_argument("--fit-on", metavar="NAME",
+                        help="With --held-out: fit on the recording NAME_rank{r}.pt of run_dir, "
+                             "such as history, and score on every rank of experts_rank{r}.pt")
     parser.add_argument("--placements", type=Path, metavar="FILE",
                         help="Fit a placement per layer and --caps entry and save their seats")
     parser.add_argument("--caps", type=float, nargs="+", default=[float("inf"), 1.2, 1.05])
@@ -427,27 +442,34 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    files = sorted(args.run_dir.glob("experts_rank*.pt"), key=lambda f: int(f.stem[12:]))
-    routing = torch.stack([torch.load(f).long() for f in files], dim=1)  # [layers, ranks, T, k]
+    routing = load_routing(args.run_dir, "experts")
     ranks, T = routing.shape[1:3]
     home = (torch.arange(ranks * T) // T * args.nodes // ranks).to(device)
     print(f"{args.nodes} nodes, {ranks} ranks, {args.experts} experts, {T} tokens per rank, "
           f"top {routing.shape[3]}, {routing.shape[0]} layers recorded\n")
-    layers = args.layers if args.layers else range(routing.shape[0])
+    layers = args.layers if args.layers else list(range(routing.shape[0]))
     if args.placements:
         torch.save(placements(routing, home, args.experts, args.nodes, args.caps), args.placements)
         raise SystemExit
     if args.held_out:
+        # Fit on --fit-on's recording, or on half of every node's ranks of this one.
         rank = (torch.arange(ranks * T) // T).to(device)
+        half = rank % G < G // 2
+        other = load_routing(args.run_dir, args.fit_on) if args.fit_on else None
         print("| layer | fit | scored | any node | load | receiver |\n|---|---|---|---|---|---|")
         rows = {}
         for i in layers:
-            row = rows[i] = held_out(routing[i].flatten(0, 1).to(device), home, rank, args.experts,
-                                     args.nodes, args.partition, args.cap)
+            route = routing[i].flatten(0, 1).to(device)
+            fit = (other[i].flatten(0, 1).to(device), home) if args.fit_on else (route[half], home[half])
+            scored = (route, home) if args.fit_on else (route[~half], home[~half])
+            row = rows[i] = held_out(fit, scored, args.experts, args.nodes, args.partition, args.cap)
             print(f"| {i} | {row['fit']:.1%} | {row['scored']:.1%} | {row['any node']:.1%} | "
                   f"{row['load']:.3f}x | {row['receiver']:.1%} |", flush=True)
             if args.out:
                 args.out.write_text(json.dumps(rows))
+        mean = {key: sum(row[key] for row in rows.values()) / len(rows) for key in rows[layers[0]]}
+        print(f"| mean | {mean['fit']:.1%} | {mean['scored']:.1%} | {mean['any node']:.1%} | "
+              f"{mean['load']:.3f}x | {mean['receiver']:.1%} |")
         raise SystemExit
 
     names = ["swaps"] + ["partition"] * bool(args.partition) + [f"guests {N}" for N in GUESTS]
@@ -460,7 +482,7 @@ if __name__ == "__main__":
         row = rows[i] = layer_bounds(
             routing[i].flatten(0, 1).to(device), home, args.experts, args.nodes, args.lp, args.partition
         )
-        cells = [row["swaps"]] + [min(row["partition"])] * bool(args.partition)
+        cells = [row["swaps"]] + ([min(row["partition"])] if args.partition else [])
         cells += list(row["guests"].values()) + list(row.get("guests_bound", {}).values())
         cells += list(row["guests_on_best"].values())
         print(f"| {i} | {row['none'] / home.numel():.3f} | {len(row['swap_trail']) - 1} | "

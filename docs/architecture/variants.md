@@ -51,17 +51,19 @@ node, so guests of the experts a node asks other nodes for most remove pilots.
    `replicas.py`, so `rbd_combine_dispatch` runs unchanged on `Guests.grown[route]`.
 4. `exchange_requests` tells every rank which guests the others want: one all-gather
    and one host sync, which gives the split sizes of the transfer.
-5. `GuestPool` holds two sets of `slots` experts. `fetch` fills the idle set from the
+5. `GuestPool` holds one set of `slots` experts, which every layer overwrites: a
+   layer's guests are discarded once it has run. `fetch` fills the slots from the
    owners in one all2all per weight tensor, on a side stream and a communicator that
-   nothing else uses, so the transfer runs under whatever the layer does meanwhile.
-   `take` swaps the sets, and `wait` makes the stream wait for the set in use.
+   nothing else uses, and starts only after the work queued so far, which may still
+   read the last guests. `wait` makes the stream wait for the transfer.
 
 In the model (`scripts/ds_guests.py`, mode `rbd_guests`) all layers share one pool, so
-guests take `2 * slots` experts of GPU memory whatever the depth. In MoE layer i every
-rank starts pulling layer i + 1's guests. They come from layer i + 1's router applied
+guests take `slots` experts of GPU memory whatever the depth. When MoE layer i has
+finished, every rank starts pulling layer i + 1's guests, so the weights travel under
+the attention between the two layers, while the network is idle. They come from layer i + 1's router applied
 to layer i's tokens (speculative), from a recording of another batch (static), or of
 this batch (oracle). The recorded sources know their transfers when the mode is built
-and add no sync per layer; their layer 0 guests travel under the last layer of the
+and add no sync per layer; their layer 0 guests travel after the last layer of the
 forward before. The expert call runs a rank's experts and its guests in one output by
 launching DeepSpeed's grouped GEMM kernel once per weight tensor, with no host sync. It
 runs on two-lane RBD by default: a guest turns a pilot into same-node rows, which the
