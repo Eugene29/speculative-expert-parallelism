@@ -38,9 +38,9 @@ job scripts behind them are in [experiments/README.md](experiments/README.md).
   `benchmark/prefetch_bound.py`), 10 s a layer on 8 CPU threads (400B 02).
 - [ ] What a placement is fit to. Fit to another text, swaps leave 79% of the pilots
   and give 1.11x; fit to the timed batch, 75% and 1.12x to 1.19x. The inter-node time
-  follows what the busiest node receives (88% and 82%), not the pilots. Untried: a
-  search that minimizes the busiest node's pilots, a tighter load cap, and a fit to
-  more than one batch (400B 02).
+  follows what the busiest node receives (88% and 82%), not the pilots. Counted and
+  not timed: `--norm 8 --caps 1.02` leaves the busiest node 78.5% against 82.2%, for
+  76.0% of the pilots against 74.8%. Untried: a fit to more than one batch (400B 02).
 - [ ] Why one placement gained 10.5% in one job and 16.2% in the next, on the same
   routing with equal pilot counts. The nodes differed, and the two fits are different
   local optima; neither is separated (400B 02).

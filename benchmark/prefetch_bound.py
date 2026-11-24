@@ -26,6 +26,7 @@ Usage:
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --held-out --fit-on history
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --placements LOGS/placements.pt
     python -m benchmark.prefetch_bound LOGS/model --placements LOGS/static.pt --fit-on history
+    python -m benchmark.prefetch_bound LOGS/model --placements LOGS/busiest.pt --norm 8 --caps 1.02
     PYTHONPATH=/pscratch/sd/e/eku/pylibs:. python -m benchmark.prefetch_bound LOGS/model --partition
 """
 import argparse
@@ -81,6 +82,7 @@ class Swaps:
         node_of: torch.Tensor,
         nodes: int,
         cap: float = float("inf"),
+        norm: float = 1.0,
     ) -> None:
         """Index the routing.
 
@@ -91,6 +93,9 @@ class Swaps:
             nodes: Number of nodes.
             cap: Most copies a node's experts may get, as a multiple of the mean over
                 the nodes. A swap may not push a node over it, or further over it.
+            norm: The search lowers the sum over the nodes of (pilots the node
+                receives) ** norm. 1 counts pilots. A large norm lowers what the
+                busiest node receives, which is what an all2all waits for.
         """
         self.route, self.nodes, self.node_of = route, nodes, node_of.clone()
         self.load = torch.bincount(route.flatten(), minlength=node_of.numel()).float()
@@ -102,6 +107,7 @@ class Swaps:
         ends = torch.bincount(route.flatten(), minlength=node_of.numel()).cumsum(0)
         self.span = torch.stack([torch.cat([ends[:1] * 0, ends[:-1]]), ends], dim=1).tolist()
         self.total = pilots(self.cnt, self.away)
+        self.norm, self.received = norm, ((self.cnt > 0) & self.away).sum(dim=0).double()
         self.made: list[tuple[int, int]] = []  # the swaps, as pairs of experts, in order
 
     def _only(self, e: int, f: int) -> torch.Tensor:
@@ -152,26 +158,29 @@ class Swaps:
         return [(int(i) // E, int(i) % E) for i in top]
 
     def step(self, tries: int = 8) -> bool:
-        """Make the best of the `tries` most promising swaps, if it removes pilots.
+        """Make the best of the `tries` most promising swaps, if it lowers the score.
 
         Returns:
             improved: Whether a swap was made.
         """
         best = (0, None)
-        for e, f in self.candidates(tries):
+        for e, f in self.candidates(tries if self.norm == 1 else 4 * tries):
             if self.node_of[e] == self.node_of[f]:  # fewer allowed swaps than tries
                 continue
             rows, cnt = self._moved(e, f)
-            delta = pilots(cnt, self.away[rows]) - pilots(self.cnt[rows], self.away[rows])
+            away = self.away[rows]
+            change = ((cnt > 0) & away).sum(dim=0) - ((self.cnt[rows] > 0) & away).sum(dim=0)
+            delta = ((self.received + change) ** self.norm).sum() - (self.received**self.norm).sum()
             if delta < best[0]:
-                best = (delta, (e, f, rows, cnt))
+                best = (delta, (e, f, rows, cnt, change))
         if best[1] is None:
             return False
-        e, f, rows, cnt = best[1]
+        e, f, rows, cnt, change = best[1]
         self.cnt[rows] = cnt
         self.node_of[[e, f]] = self.node_of[[f, e]]
         self.made.append((e, f))
-        self.total += best[0]
+        self.received += change
+        self.total += int(change.sum())
         return True
 
     def descend(self) -> list[int]:
@@ -419,6 +428,7 @@ def place_layer(
     E: int,
     nodes: int,
     caps: list[float],
+    norm: float = 1.0,
 ) -> tuple[dict[str, dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
     """Fit one layer's placement per load cap to its routing.
 
@@ -438,7 +448,7 @@ def place_layer(
     load = torch.bincount(route.flatten(), minlength=E).float()
     searches = {"ranks": Swaps(route, home, contiguous, nodes)}
     for cap in caps:
-        searches[f"swaps{cap:g}"] = Swaps(route, home, contiguous, nodes, cap)
+        searches[f"swaps{cap:g}"] = Swaps(route, home, contiguous, nodes, cap, norm)
         searches[f"swaps{cap:g}"].descend()
 
     fits = {}
@@ -461,6 +471,7 @@ def placements(
     E: int,
     nodes: int,
     caps: list[float],
+    norm: float = 1.0,
 ) -> dict[str, dict[str, object]]:
     """Fit a placement per layer and load cap to a whole recording, for the model scripts.
 
@@ -473,7 +484,7 @@ def placements(
         fits: Per placement, "seat" [layers, E] for scripts/ds_placed.py and "pairs",
             a [num_swaps, 2] tensor per layer, for scripts/ds_swaps.py.
     """
-    jobs = [(route.flatten(0, 1).to(home.device), home, E, nodes, caps) for route in routing]
+    jobs = [(route.flatten(0, 1).to(home.device), home, E, nodes, caps, norm) for route in routing]
     if home.is_cuda:
         layers = [place_layer(*job) for job in jobs]
     else:
@@ -509,6 +520,9 @@ if __name__ == "__main__":
     parser.add_argument("--placements", type=Path, metavar="FILE",
                         help="Fit a placement per layer and --caps entry and save their seats")
     parser.add_argument("--caps", type=float, nargs="+", default=[float("inf"), 1.2, 1.05])
+    parser.add_argument("--norm", type=float, default=1.0,
+                        help="With --placements: lower sum(pilots a node receives ** norm). "
+                             "1 counts pilots, a large norm targets the busiest node")
     parser.add_argument("--cap", type=float, default=float("inf"),
                         help="Most load a node may get in a held-out fit, as a multiple of the mean")
     parser.add_argument("--device", help="cuda or cpu. A busy shared GPU is slower than the CPU here")
@@ -525,7 +539,8 @@ if __name__ == "__main__":
     layers = args.layers if args.layers else list(range(routing.shape[0]))
     if args.placements:
         fit_to = load_routing(args.run_dir, args.fit_on) if args.fit_on else routing
-        torch.save(placements(fit_to, home, args.experts, args.nodes, args.caps), args.placements)
+        fits = placements(fit_to, home, args.experts, args.nodes, args.caps, args.norm)
+        torch.save(fits, args.placements)
         raise SystemExit
     if args.held_out:
         # Fit on --fit-on's recording, or on half of every node's ranks of this one.
