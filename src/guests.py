@@ -5,9 +5,9 @@ node whose weights a rank holds for the length of one layer. A copy routed to a 
 stays on the token's node, so guests of the experts a node asks other nodes for most
 remove inter-node rows.
 
-A rank has `slots` guest slots on its GPU, and every layer reuses them. While one layer
-runs, the next layer's guests travel GPU to GPU from the ranks that own them, on a
-communicator of their own, so the transfer overlaps the layer's all2alls and experts.
+A rank has `slots` guest slots on its GPU, and every layer overwrites them. When a
+layer has finished, the next layer's guests travel GPU to GPU from the ranks that own
+them, on a communicator of their own, under the attention between the two layers.
 
 Four steps, each one function or class here:
 
@@ -25,8 +25,8 @@ Four steps, each one function or class here:
                but two ranks of a node may pull the same expert.
     3. exchange_requests(): every rank tells the others which guests it wants, and
        learns which of its own experts to send to whom.
-    4. GuestPool: two sets of slots. fetch() fills the idle set from the owners while
-       the other is in use, and take() swaps them.
+    4. GuestPool: the slots. fetch() fills them from the owners once the layer that
+       used them has run.
 
 Guests reuse the numbering of spec_ep.replicas: every rank's block of expert ids grows
 from L to L + slots, a guest being a new id after the rank's own experts. Experts stay
@@ -342,16 +342,18 @@ def exchange_requests(
 
 
 class GuestPool:
-    """Two sets of `slots` experts' weights on the GPU, filled from the ranks that own them.
+    """`slots` experts' weights on the GPU, filled from the ranks that own them.
 
-    One set is in use while fetch() fills the other, and take() swaps them. fetch()
-    returns at once: the transfer runs on the pool's stream and communicator, under
-    whatever the main stream does, and starts only after the work that still reads the
-    idle set. wait() makes the current stream wait for the set in use, which costs
-    nothing when its transfer is already over.
+    One set of slots, which every layer overwrites: a layer's guests are discarded
+    once it has run. fetch() returns at once. The transfer runs on the pool's stream
+    and communicator, and starts only after the work queued so far, which may still
+    read the guests of the layer before. So call fetch() when a layer has finished:
+    the weights then travel under the attention that follows, while the network is
+    idle. wait() makes the current stream wait for them, which costs nothing when the
+    transfer is already over.
 
-    `times` holds three CUDA events per set for its last fetch: when the transfer
-    started, when the weights had arrived, and when wait() first needed them.
+    `times` holds three CUDA events for the last fetch: when the transfer started,
+    when the weights had arrived, and when wait() first needed them.
     started.elapsed_time(arrived) is how long the transfer took, and
     arrived.elapsed_time(needed) how long the weights sat ready (negative when the
     stream had to wait for them).
@@ -363,7 +365,7 @@ class GuestPool:
         slots: int,
         group: dist.ProcessGroup,
     ) -> None:
-        """Allocate both sets.
+        """Allocate the slots.
 
         Args:
             like: One [L, ...] tensor per weight tensor of an expert, such as a layer's
@@ -372,31 +374,29 @@ class GuestPool:
             group: Process group holding the experts, used for nothing else, so a
                 fetch does not queue behind a layer's all2alls.
         """
-        self.sets = [[w.new_empty((slots, *w.shape[1:])) for w in like] for _ in range(2)]
+        self.weights = [w.new_empty((slots, *w.shape[1:])) for w in like]
         self.group, self.stream = group, torch.cuda.Stream(like[0].device)
-        self.times: list[list[torch.cuda.Event | None] | None] = [None, None]
-        self.current = 0
+        self.times: list[torch.cuda.Event | None] | None = None
         self._sending = None
 
     def fetch(self, sources: list[torch.Tensor], request: Request) -> None:
-        """Start filling the idle set with the guests every rank asked for. Collective over group.
+        """Start filling the slots with the guests every rank asked for. Collective over group.
 
         Args:
             sources: This rank's own experts of the layer the guests are for, one
                 [L, ...] tensor per weight tensor.
             request: What exchange_requests() returned for those guests.
         """
-        idle = 1 - self.current
         free, started, arrived = (torch.cuda.Event(enable_timing=True) for _ in range(3))
-        free.record()  # everything queued so far may still read the idle set
-        self.times[idle] = [started, arrived, None]
+        free.record()  # everything queued so far may still read the slots
+        self.times = [started, arrived, None]
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(free)
             started.record()
             # NCCL reads these until the transfer ends, which is before the next fetch.
             self._sending = [source[request.rows] for source in sources]
         num = sum(request.recv)
-        for rows, guests in zip(self._sending, self.sets[idle]):
+        for rows, guests in zip(self._sending, self.weights):
             # One block per transfer: the event clock leaves another stream current.
             with torch.cuda.stream(self.stream):
                 work = dist.all_to_all_single(
@@ -407,22 +407,11 @@ class GuestPool:
         with torch.cuda.stream(self.stream):
             arrived.record()
 
-    def take(self) -> list[torch.Tensor]:
-        """Swap the sets: the one the last fetch filled is now in use.
-
-        Returns:
-            weights: The set in use, one [slots, ...] tensor per weight tensor. Call
-                wait() before reading them.
-        """
-        self.current = 1 - self.current
-        return self.sets[self.current]
-
     def wait(self) -> None:
-        """Make the current stream wait until the set in use has arrived."""
-        times = self.times[self.current]
-        if times is None:
+        """Make the current stream wait until the last fetch has arrived."""
+        if self.times is None:
             return
-        if times[2] is None:
-            times[2] = torch.cuda.Event(enable_timing=True)
-            times[2].record()
-        torch.cuda.current_stream().wait_event(times[1])
+        if self.times[2] is None:
+            self.times[2] = torch.cuda.Event(enable_timing=True)
+            self.times[2].record()
+        torch.cuda.current_stream().wait_event(self.times[1])

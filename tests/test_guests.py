@@ -141,8 +141,7 @@ def _check_pool(rank: int, init_file: Path, world: int) -> None:
     """Pull random guests twice on one rank and check every slot against its owner's weights.
 
     Expert e's two weight tensors are filled with e and with -e, so a slot says whose
-    weights it holds. The second fetch goes to the other set, and must not disturb
-    the one in use.
+    weights it holds. The second fetch overwrites the first and leaves a slot empty.
     """
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
     try:
@@ -151,23 +150,19 @@ def _check_pool(rank: int, init_file: Path, world: int) -> None:
         sources = [own.view(L, 1, 1).expand(L, 4, 3).contiguous(), -own.view(L, 1).repeat(1, 5)]
         pool = GuestPool(sources, SLOTS, dist.group.WORLD)
 
-        held = []
         for fetch in range(2):
             gen = torch.Generator().manual_seed(100 * fetch + rank)
             others = torch.arange(E)[torch.arange(E) // L != rank]
             want = others[torch.randperm(others.numel(), generator=gen)[: SLOTS - fetch]].sort().values
             want = torch.cat([want, torch.full((fetch,), -1)]).to(device)  # the second leaves a slot empty
             pool.fetch(sources, exchange_requests(want, L))
-            if fetch:
-                torch.testing.assert_close(pool.sets[pool.current][0][:, 0, 0], held[0].float())
-            weights = pool.take()
             pool.wait()
+            weights = pool.weights
             filled = want[want >= 0].float()
             torch.testing.assert_close(weights[0][: filled.numel(), 0, 0], filled)
             torch.testing.assert_close(weights[1][: filled.numel(), 0], -filled)
-            held.append(want)
         torch.cuda.synchronize()
-        started, arrived, needed = pool.times[pool.current]
+        started, arrived, needed = pool.times
         assert started.elapsed_time(arrived) >= 0 and needed is not None
     finally:
         dist.destroy_process_group()
