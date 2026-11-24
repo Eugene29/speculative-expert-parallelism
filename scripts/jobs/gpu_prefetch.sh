@@ -11,6 +11,8 @@
 #       -C "gpu&hbm80g" --gpus-per-node=4 -A m5421_g bash -l scripts/jobs/gpu_prefetch.sh
 #   LAYERS= STEPS=guests GUEST_MODES="two_lane rbd_guests:slots=8,source=static" OUT=... \
 #       salloc -N 4 ... bash -l scripts/jobs/gpu_prefetch.sh
+#   LAYERS= STEPS=placed PLACEMENTS=logs/placements_4n.pt OUT=... salloc -N 4 ... \
+#       bash -l scripts/jobs/gpu_prefetch.sh
 cd "${REPO:-$(dirname "$(readlink -f "$0")")/../..}"
 REPO=$PWD
 OUT=${OUT:-logs/$(date +%Y-%m-%d_%H-%M-%S)}
@@ -22,7 +24,7 @@ if [ -z "$JOB_COPY" ]; then
   cp "$REPO/scripts/jobs/gpu_prefetch.sh" "$OUT/job.sh"
   REPO=$REPO OUT=$OUT JOB_COPY=1 exec bash -l "$OUT/job.sh"
 fi
-STEPS=${STEPS:-"plan model guests"}
+STEPS=${STEPS:-"plan model guests placed"}
 N=$SLURM_JOB_NUM_NODES
 MODEL=${MODEL:-/pscratch/sd/e/eku/spec_ep/models/Qwen3.5-397B-A17B}
 LAYERS=${LAYERS-30}
@@ -73,16 +75,24 @@ if wants model; then
   LOGS=$OUT/model step model 1200 $REPO $all $model --record --modes $MODES
 fi
 
-# Guests on two-lane RBD: how many fit under a layer, where they come from, the two
-# placements, and the choices. A step of its own, so a failure costs no other mode.
+# Guests on two-lane RBD, pulled under the attention before their layer: how many
+# arrive in time, and what the forward then takes. A step of its own, so a failure
+# costs no other mode.
 if wants guests; then
-  GUEST_MODES=${GUEST_MODES:-"two_lane \
-      rbd_guests:slots=4,source=static rbd_guests:slots=$S,source=static \
-      rbd_guests:slots=16,source=static rbd_guests:slots=$S rbd_guests:slots=$S,source=oracle \
-      rbd_guests:slots=$S,source=static,placement=redundant \
-      rbd_guests:slots=$S,source=static,choice=pilots \
-      rbd_guests:slots=$S,source=static,choice=pilots,balance=2"}
+  GUEST_MODES=${GUEST_MODES:-"two_lane:early=0.5 \
+      rbd_guests:slots=1,source=oracle,early=0.5 rbd_guests:slots=2,source=oracle,early=0.5 \
+      rbd_guests:slots=4,source=oracle,early=0.5 rbd_guests:slots=$S,source=oracle,early=0.5"}
   LOGS=$OUT/guests step guests 1500 $REPO $all $model --modes $GUEST_MODES
+fi
+
+# Two-lane RBD under placements fit offline to this batch (PLACEMENTS, a file of
+# benchmark/prefetch_bound.py --placements): what swapping experts is worth at best.
+if wants placed; then
+  PLACED_MODES=${PLACED_MODES:-"two_lane:early=0.5 two_lane_placed:seat=contiguous,early=0.5 \
+      two_lane_placed:seat=ranks,early=0.5 two_lane_placed:seat=swaps1.05,early=0.5 \
+      two_lane_placed:seat=swaps1.2,early=0.5 two_lane_placed:seat=swapsinf,early=0.5"}
+  LOGS=$OUT/placed step placed 1500 $REPO $all $model --record --placements $PLACEMENTS \
+      --modes $PLACED_MODES
 fi
 
 # The checkout before the change, on the same nodes.

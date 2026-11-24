@@ -13,6 +13,9 @@ static or oracle), placement (unique or redundant), choice (demand or pilots), b
 and lanes (2 for two-lane RBD, 1 for RBD in one all2all), as in
 rbd_guests:slots=8,source=static. After its first forward it prints how its guests
 compare with the oracle's and what pulling them took (GuestDispatch.measure).
+two_lane_placed is built here too (scripts/ds_placed.py): two-lane RBD on this batch's
+recorded routing under a placement of --placements, as in
+two_lane_placed:seat=swaps1.05,early=0.5. It moves no weights, so it only times.
 
 The default model is Qwen3.6-35B-A3B. The target workload is Qwen3.5-397B-A17B, which
 needs 16 GPUs of 80 GB; --layers 30 times its first half on 8.
@@ -107,6 +110,7 @@ from benchmark.all2all.modes import GROUPED, MODES, Mode, build_mode, parse_mode
 from spec_ep.phase_clock import Event, PhaseClock, Totals, totals, write_trace
 
 from ds_guests import GuestDispatch
+from ds_placed import PlacedDispatch
 from ds_utils import (
     add_expert_statistics_hook,
     count_params,
@@ -125,7 +129,8 @@ from ds_utils import (
 logs = Path(os.environ["LOGS"])
 logs.mkdir(parents=True, exist_ok=True)
 LAYER = "moe/layer"  # the span around MoE layer i is called moe/layer{i}
-GUESTS = "rbd_guests"  # the one mode built here, not by benchmark/all2all/modes.py
+GUESTS = "rbd_guests"  # built here, not by benchmark/all2all/modes.py
+PLACED = "two_lane_placed"  # built here too; hands the experts grouped rows, as two_lane does
 Row = tuple[str, str, str, str]  # scope, step, category and link of one row of the events table
 
 
@@ -208,19 +213,21 @@ def grouped_experts(layer: AutoEPMoELayer) -> Callable[[torch.Tensor, torch.Tens
 
 def set_mode(
     engine: deepspeed.DeepSpeedEngine,
-    mode: Mode | GuestDispatch | None,
+    mode: Mode | GuestDispatch | PlacedDispatch | None,
     grouped: bool = False,
 ) -> None:
     """Make every AutoEP layer dispatch and combine through mode; None is its own path.
 
-    A GuestDispatch gives every layer its own function. A grouped mode hands the
-    experts rows grouped by expert, so it gets grouped_experts() of the layer.
+    A GuestDispatch or PlacedDispatch gives every layer its own function. A grouped
+    mode hands the experts rows grouped by expert, so it gets grouped_experts() of the
+    layer.
     """
     layers = [m for m in engine.module.modules() if isinstance(m, AutoEPMoELayer)]
     for i, layer in enumerate(layers):
-        layer.combine_dispatch = mode.for_layer(i) if isinstance(mode, GuestDispatch) else mode
+        dispatch = mode.for_layer(i) if hasattr(mode, "for_layer") else mode
         if grouped:
-            layer.combine_dispatch = partial(_with_experts, mode, grouped_experts(layer))
+            dispatch = partial(_with_experts, dispatch, grouped_experts(layer))
+        layer.combine_dispatch = dispatch
 
 
 def _with_experts(
@@ -515,6 +522,8 @@ def parse_args() -> argparse.Namespace:
                         help="Text of the batch that rbd_guests:source=static takes its guests from")
     parser.add_argument("--history-skip", type=int, default=600_000,
                         help="Tokens of --history-text to skip: it starts with the timed text")
+    parser.add_argument("--placements",
+                        help="File of benchmark/prefetch_bound.py --placements, for two_lane_placed")
     parser.add_argument("--record", action="store_true",
                         help="Save the expert routing to LOGS/experts_rank{r}.pt before timing")
     parser.add_argument("--profile", nargs="*", choices=["events", "torch", "flops", "comm"],
@@ -533,8 +542,10 @@ def main() -> None:
     model_id, seq_len = args.model, args.seq_len
     full_collections = watch_full_collections()
 
-    known = (*MODES, GUESTS)
-    grouped = lambda spec: parse_mode(spec, known)[0] in GROUPED
+    known = (*MODES, GUESTS, PLACED)
+    grouped = lambda spec: parse_mode(spec, known)[0] in (*GROUPED, PLACED)
+    placed = [spec for spec in args.modes if parse_mode(spec, known)[0] == PLACED]
+    seats = torch.load(args.placements) if args.placements else {}
     guest_settings = {
         spec: parse_mode(spec, known)[1] for spec in args.modes if parse_mode(spec, known)[0] == GUESTS
     }
@@ -555,14 +566,15 @@ def main() -> None:
         # Recorded routing: this batch's for --record and the oracle guests, another
         # batch's for the static guests.
         routing = {}
-        if args.record or "oracle" in sources:
+        if args.record or "oracle" in sources or placed:
             routing["oracle"] = record_expert_routing(engine, batch)
-        if args.record:
-            torch.save(routing["oracle"], logs / f"experts_rank{rank}.pt")
-        if "static" in sources:
+        if args.record or "static" in sources:
             history = get_batch(model_id, engine.device, seq_len, args.sequences,
                                 args.history_text, args.history_skip)
             routing["static"] = record_expert_routing(engine, history)
+        if args.record:
+            torch.save(routing["oracle"], logs / f"experts_rank{rank}.pt")
+            torch.save(routing["static"], logs / f"history_rank{rank}.pt")
 
         modes = {}
         for spec in args.modes:
@@ -571,6 +583,12 @@ def main() -> None:
                 modes[spec] = GuestDispatch(
                     layers, args.gpus_per_node, local_group, fetch_group, **settings,
                     routing=routing.get(settings.get("source", "speculative")),
+                )
+            elif spec in placed:
+                settings = parse_mode(spec, known)[1]
+                modes[spec] = PlacedDispatch(
+                    layers, args.gpus_per_node, local_group, routing["oracle"],
+                    seats.get(settings.get("seat")), settings.get("early"),
                 )
             elif spec != "autoep":
                 modes[spec] = build_mode(
