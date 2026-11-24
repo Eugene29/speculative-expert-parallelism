@@ -394,7 +394,10 @@ class GuestPool:
             self.stream.wait_event(free)
             started.record()
             # NCCL reads these until the transfer ends, which is before the next fetch.
-            self._sending = [source[request.rows] for source in sources]
+            # The request's rows are kept too: this stream reads them after the call
+            # returns, and the main stream would reuse their memory once freed.
+            self._rows = request.rows
+            self._sending = [source[self._rows] for source in sources]
         num = sum(request.recv)
         for rows, guests in zip(self._sending, self.weights):
             # One block per transfer: the event clock leaves another stream current.

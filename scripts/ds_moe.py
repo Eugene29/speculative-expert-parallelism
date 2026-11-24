@@ -16,6 +16,11 @@ compare with the oracle's and what pulling them took (GuestDispatch.measure).
 two_lane_placed is built here too (scripts/ds_placed.py): two-lane RBD on this batch's
 recorded routing under a placement of --placements, as in
 two_lane_placed:seat=swaps1.05,early=0.5. It moves no weights, so it only times.
+two_lane_swaps (scripts/ds_swaps.py) makes the swaps that lead to such a placement, a
+round per layer and forward under the attention, as in
+two_lane_swaps:fit=swaps1.05,per_rank=2,early=0.5. It moves the weights for good, so
+give it last: the modes before it are checked on the model as loaded, and all of them
+are then timed on the swapped one, which changes no time of theirs.
 
 The default model is Qwen3.6-35B-A3B. The target workload is Qwen3.5-397B-A17B, which
 needs 16 GPUs of 80 GB; --layers 30 times its first half on 8.
@@ -111,6 +116,7 @@ from spec_ep.phase_clock import Event, PhaseClock, Totals, totals, write_trace
 
 from ds_guests import GuestDispatch
 from ds_placed import PlacedDispatch
+from ds_swaps import SwapDispatch
 from ds_utils import (
     add_expert_statistics_hook,
     count_params,
@@ -131,6 +137,7 @@ logs.mkdir(parents=True, exist_ok=True)
 LAYER = "moe/layer"  # the span around MoE layer i is called moe/layer{i}
 GUESTS = "rbd_guests"  # built here, not by benchmark/all2all/modes.py
 PLACED = "two_lane_placed"  # built here too; hands the experts grouped rows, as two_lane does
+SWAPS = "two_lane_swaps"  # built here too, grouped rows; it moves weights, so give it last
 Row = tuple[str, str, str, str]  # scope, step, category and link of one row of the events table
 
 
@@ -213,12 +220,12 @@ def grouped_experts(layer: AutoEPMoELayer) -> Callable[[torch.Tensor, torch.Tens
 
 def set_mode(
     engine: deepspeed.DeepSpeedEngine,
-    mode: Mode | GuestDispatch | PlacedDispatch | None,
+    mode: Mode | GuestDispatch | PlacedDispatch | SwapDispatch | None,
     grouped: bool = False,
 ) -> None:
     """Make every AutoEP layer dispatch and combine through mode; None is its own path.
 
-    A GuestDispatch or PlacedDispatch gives every layer its own function. A grouped
+    A GuestDispatch, PlacedDispatch or SwapDispatch gives every layer its own function. A grouped
     mode hands the experts rows grouped by expert, so it gets grouped_experts() of the
     layer.
     """
@@ -542,10 +549,11 @@ def main() -> None:
     model_id, seq_len = args.model, args.seq_len
     full_collections = watch_full_collections()
 
-    known = (*MODES, GUESTS, PLACED)
-    grouped = lambda spec: parse_mode(spec, known)[0] in (*GROUPED, PLACED)
+    known = (*MODES, GUESTS, PLACED, SWAPS)
+    grouped = lambda spec: parse_mode(spec, known)[0] in (*GROUPED, PLACED, SWAPS)
     placed = [spec for spec in args.modes if parse_mode(spec, known)[0] == PLACED]
-    seats = torch.load(args.placements) if args.placements else {}
+    swapped = [spec for spec in args.modes if parse_mode(spec, known)[0] == SWAPS]
+    fits = torch.load(args.placements) if args.placements else {}
     guest_settings = {
         spec: parse_mode(spec, known)[1] for spec in args.modes if parse_mode(spec, known)[0] == GUESTS
     }
@@ -558,8 +566,9 @@ def main() -> None:
     layers = [m for m in engine.module.modules() if isinstance(m, AutoEPMoELayer)]
     layer = layers[0]
     local_group, _ = torch.distributed.new_subgroups(group_size=args.gpus_per_node)
-    # Guest weights travel on a communicator of their own, under a layer's all2alls.
-    fetch_group = torch.distributed.new_group(list(range(world_size))) if guest_settings else None
+    # Guest and swapped weights travel on a communicator of their own.
+    side = guest_settings or swapped
+    fetch_group = torch.distributed.new_group(list(range(world_size))) if side else None
     width = max(map(len, args.modes))
 
     with torch.inference_mode():
@@ -588,7 +597,13 @@ def main() -> None:
                 settings = parse_mode(spec, known)[1]
                 modes[spec] = PlacedDispatch(
                     layers, args.gpus_per_node, local_group, routing["oracle"],
-                    seats.get(settings.get("seat")), settings.get("early"),
+                    fits.get(settings.get("seat"), {}).get("seat"), settings.get("early"),
+                )
+            elif spec in swapped:
+                settings = parse_mode(spec, known)[1]
+                modes[spec] = SwapDispatch(
+                    layers, args.gpus_per_node, local_group, fetch_group,
+                    fits[settings.pop("fit")]["pairs"], **settings,
                 )
             elif spec != "autoep":
                 modes[spec] = build_mode(
@@ -617,6 +632,8 @@ def main() -> None:
                    f"| peak GPU memory {peak.item():.2f} GiB on the fullest rank")
             if isinstance(mode, GuestDispatch):
                 mode.measure(lambda: engine(**batch, use_cache=False), print0, spec)
+            if isinstance(mode, SwapDispatch):
+                mode.measure(lambda: timed_forward(engine, batch), print0, spec)
 
         # Rounds of one timed forward per mode, each followed by a traced one of the
         # same mode, so drift over the run favors neither the modes nor the tracing.

@@ -25,6 +25,7 @@ Usage:
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --held-out --cap 1.05
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --held-out --fit-on history
     python -m benchmark.prefetch_bound LOGS/model --nodes 4 --placements LOGS/placements.pt
+    python -m benchmark.prefetch_bound LOGS/model --placements LOGS/static.pt --fit-on history
     PYTHONPATH=/pscratch/sd/e/eku/pylibs:. python -m benchmark.prefetch_bound LOGS/model --partition
 """
 import argparse
@@ -101,6 +102,7 @@ class Swaps:
         ends = torch.bincount(route.flatten(), minlength=node_of.numel()).cumsum(0)
         self.span = torch.stack([torch.cat([ends[:1] * 0, ends[:-1]]), ends], dim=1).tolist()
         self.total = pilots(self.cnt, self.away)
+        self.made: list[tuple[int, int]] = []  # the swaps, as pairs of experts, in order
 
     def _only(self, e: int, f: int) -> torch.Tensor:
         """Tokens routed to e and not to f."""
@@ -168,6 +170,7 @@ class Swaps:
         e, f, rows, cnt = best[1]
         self.cnt[rows] = cnt
         self.node_of[[e, f]] = self.node_of[[f, e]]
+        self.made.append((e, f))
         self.total += best[0]
         return True
 
@@ -359,22 +362,55 @@ def held_out(
 
 
 def deal(node_of: torch.Tensor, load: torch.Tensor, nodes: int) -> torch.Tensor:
-    """Seat every node's experts on its ranks, dealt by load so the ranks get equal shares.
+    """Give every node's experts to its ranks, dealt by load so the ranks get equal shares.
 
     Returns:
-        seat: [E] id that serves each expert: its rank * L plus its place on that rank.
+        rank_of: [E] rank of each expert.
     """
     E = node_of.numel()
     L = E // (nodes * G)
-    seat = torch.empty_like(node_of)
+    rank_of = torch.empty_like(node_of)
     snake = torch.cat([torch.arange(G), torch.arange(G).flip(0)]).repeat(L)[: G * L].to(node_of.device)
     for n in range(nodes):
         experts = (node_of == n).nonzero().flatten()
         experts = experts[load[experts].argsort(descending=True, stable=True)]
-        for r in range(G):
-            mine = experts[snake == r].sort().values
-            seat[mine] = (n * G + r) * L + torch.arange(L, device=seat.device)
-    return seat
+        rank_of[experts] = n * G + snake
+    return rank_of
+
+
+def schedule(made: list[tuple[int, int]], rank_of: torch.Tensor, L: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Turn a search's swaps into exchanges of two seats, then bring every expert to its rank.
+
+    A seat is a rank's place for one expert, rank * L + place, and every expert starts
+    in the seat of its own id. The search's swaps come first, in order, so the pilots
+    fall with every one. Swaps inside a node follow, until every expert is on the rank
+    that rank_of gives it. A swap never exchanges two seats of one rank.
+
+    Returns:
+        pairs: [num_swaps, 2] the two seats of every swap, in order.
+        seat: [E] seat of each expert after all of them.
+    """
+    seat = list(range(rank_of.numel()))
+    pairs = []
+
+    def swap(e: int, f: int) -> None:
+        if seat[e] // L != seat[f] // L:
+            pairs.append((seat[e], seat[f]))
+        seat[e], seat[f] = seat[f], seat[e]
+
+    for e, f in made:
+        swap(e, f)
+    target = rank_of.tolist()
+    wrong = [e for e in range(len(seat)) if seat[e] // L != target[e]]
+    while wrong:
+        e = wrong.pop()
+        if seat[e] // L == target[e]:
+            continue
+        # An expert on e's rank-to-be that has to leave it; best one that wants e's rank.
+        there = [f for f in wrong if seat[f] // L == target[e]]
+        f = next((f for f in there if target[f] == seat[e] // L), there[0])
+        swap(e, f)
+    return torch.tensor(pairs).view(-1, 2), torch.tensor(seat)
 
 
 def place_layer(
@@ -383,34 +419,40 @@ def place_layer(
     E: int,
     nodes: int,
     caps: list[float],
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+) -> tuple[dict[str, dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
     """Fit one layer's placement per load cap to its routing.
 
     Returns:
-        seats: [E] seat of every expert per placement. "ranks" keeps the experts on
-            their nodes and only deals them to the ranks by load, which separates
-            that effect from the swaps'.
+        fits: Per placement, "seat" [E], the seat of every expert, and "pairs"
+            [num_swaps, 2], the swaps of two seats that lead there from the
+            contiguous placement. "ranks" keeps the experts on their nodes and only
+            deals them to the ranks by load, which separates that effect from the
+            swaps'.
         totals: Per placement, and for the contiguous one: the pilots, what the
             busiest node receives, and what the busiest rank's experts get.
     """
     torch.set_num_threads(4)
+    L = E // (nodes * G)
     contiguous = torch.arange(E, device=route.device) // (E // nodes)
     elsewhere = torch.arange(nodes, device=route.device) != home[:, None]
     load = torch.bincount(route.flatten(), minlength=E).float()
-    fits = {"contiguous": contiguous, "ranks": contiguous}
+    searches = {"ranks": Swaps(route, home, contiguous, nodes)}
     for cap in caps:
-        search = Swaps(route, home, contiguous, nodes, cap)
-        search.descend()
-        fits[f"swaps{cap:g}"] = search.node_of
-    seats, totals = {}, {}
-    for name, node_of in fits.items():
-        seat = torch.arange(E, device=route.device) if name == "contiguous" else deal(node_of, load, nodes)
+        searches[f"swaps{cap:g}"] = Swaps(route, home, contiguous, nodes, cap)
+        searches[f"swaps{cap:g}"].descend()
+
+    fits = {}
+    totals = {"contiguous": (contiguous, torch.arange(E))}
+    for name, search in searches.items():
+        pairs, seat = schedule(search.made, deal(search.node_of, load, nodes).cpu(), L)
+        fits[name] = {"seat": seat, "pairs": pairs}
+        totals[name] = (search.node_of, seat)
+    for name, (node_of, seat) in totals.items():
         received = ((visits(route, node_of, nodes) > 0) & elsewhere).sum(dim=0)
-        rank_load = torch.zeros(nodes * G).index_add_(0, (seat // (E // (nodes * G))).cpu(), load.cpu())
-        totals[name] = torch.tensor([received.sum(), received.max(), rank_load.max()]).float()
-        seats[name] = seat.cpu()
-    del seats["contiguous"]
-    return seats, totals
+        rank_load = torch.zeros(nodes * G).index_add_(0, seat // L, load.cpu())
+        totals[name] = torch.tensor([received.sum(), received.max(), rank_load.max(), 0]).float()
+        totals[name][3] = len(fits[name]["pairs"]) if name in fits else 0
+    return fits, totals
 
 
 def placements(
@@ -419,28 +461,36 @@ def placements(
     E: int,
     nodes: int,
     caps: list[float],
-) -> dict[str, torch.Tensor]:
-    """Fit a placement per layer and load cap to the whole recording, for scripts/ds_placed.py.
+) -> dict[str, dict[str, object]]:
+    """Fit a placement per layer and load cap to a whole recording, for the model scripts.
 
     Prints, per placement and over all layers: the pilots, what the busiest node
     receives and what the busiest rank's experts get, each as a share of the
-    contiguous placement's. On the CPU the layers are fit by 8 processes.
+    contiguous placement's, and the swaps it takes per layer. On the CPU the layers
+    are fit by 8 processes.
 
     Returns:
-        seats: [layers, E] seat of every expert per placement.
+        fits: Per placement, "seat" [layers, E] for scripts/ds_placed.py and "pairs",
+            a [num_swaps, 2] tensor per layer, for scripts/ds_swaps.py.
     """
     jobs = [(route.flatten(0, 1).to(home.device), home, E, nodes, caps) for route in routing]
     if home.is_cuda:
-        fits = [place_layer(*job) for job in jobs]
+        layers = [place_layer(*job) for job in jobs]
     else:
         with mp.get_context("spawn").Pool(8) as pool:
-            fits = pool.starmap(place_layer, jobs)
-    print("| placement | pilots | busiest node receives | busiest rank's load |\n|---|---|---|---|")
-    base = sum(totals["contiguous"] for _, totals in fits)
-    for name in fits[0][1]:
-        total = sum(totals[name] for _, totals in fits)
-        print(f"| {name} | " + " | ".join(f"{x:.1%}" for x in total / base) + " |")
-    return {name: torch.stack([seats[name] for seats, _ in fits]) for name in fits[0][0]}
+            layers = pool.starmap(place_layer, jobs)
+    print("| placement | pilots | busiest node receives | busiest rank's load | swaps per layer |")
+    print("|---|---|---|---|---|")
+    base = sum(totals["contiguous"] for _, totals in layers)
+    for name in layers[0][1]:
+        total = sum(totals[name] for _, totals in layers)
+        print(f"| {name} | " + " | ".join(f"{x:.1%}" for x in total[:3] / base[:3])
+              + f" | {total[3] / len(layers):.0f} |")
+    return {
+        name: {"seat": torch.stack([fits[name]["seat"] for fits, _ in layers]),
+               "pairs": [fits[name]["pairs"] for fits, _ in layers]}
+        for name in layers[0][0]
+    }
 
 
 if __name__ == "__main__":
@@ -454,8 +504,8 @@ if __name__ == "__main__":
     parser.add_argument("--held-out", action="store_true",
                         help="Fit placements on half of every node's ranks and score them on the rest")
     parser.add_argument("--fit-on", metavar="NAME",
-                        help="With --held-out: fit on the recording NAME_rank{r}.pt of run_dir, "
-                             "such as history, and score on every rank of experts_rank{r}.pt")
+                        help="Fit on the recording NAME_rank{r}.pt of run_dir, such as history. "
+                             "--held-out then scores on every rank of experts_rank{r}.pt")
     parser.add_argument("--placements", type=Path, metavar="FILE",
                         help="Fit a placement per layer and --caps entry and save their seats")
     parser.add_argument("--caps", type=float, nargs="+", default=[float("inf"), 1.2, 1.05])
@@ -466,6 +516,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    torch.set_num_threads(8)  # the default, every core, is far slower on these small tensors
     routing = load_routing(args.run_dir, "experts")
     ranks, T = routing.shape[1:3]
     home = (torch.arange(ranks * T) // T * args.nodes // ranks).to(device)
@@ -473,7 +524,8 @@ if __name__ == "__main__":
           f"top {routing.shape[3]}, {routing.shape[0]} layers recorded\n")
     layers = args.layers if args.layers else list(range(routing.shape[0]))
     if args.placements:
-        torch.save(placements(routing, home, args.experts, args.nodes, args.caps), args.placements)
+        fit_to = load_routing(args.run_dir, args.fit_on) if args.fit_on else routing
+        torch.save(placements(fit_to, home, args.experts, args.nodes, args.caps), args.placements)
         raise SystemExit
     if args.held_out:
         # Fit on --fit-on's recording, or on half of every node's ranks of this one.

@@ -24,7 +24,7 @@ if [ -z "$JOB_COPY" ]; then
   cp "$REPO/scripts/jobs/gpu_prefetch.sh" "$OUT/job.sh"
   REPO=$REPO OUT=$OUT JOB_COPY=1 exec bash -l "$OUT/job.sh"
 fi
-STEPS=${STEPS:-"plan model guests placed"}
+STEPS=${STEPS:-"plan model guests placed swaps"}
 N=$SLURM_JOB_NUM_NODES
 MODEL=${MODEL:-/pscratch/sd/e/eku/spec_ep/models/Qwen3.5-397B-A17B}
 LAYERS=${LAYERS-30}
@@ -93,6 +93,16 @@ if wants placed; then
       two_lane_placed:seat=swaps1.2,early=0.5 two_lane_placed:seat=swapsinf,early=0.5"}
   LOGS=$OUT/placed step placed 1500 $REPO $all $model --record --placements $PLACEMENTS \
       --modes $PLACED_MODES
+fi
+
+# Real swaps: the experts move to a placement of PLACEMENTS, a round per layer and
+# forward under the attention, and the swapped model is then timed against two-lane and
+# against the same placements replayed without moving weights. The swap mode goes last.
+if wants swaps; then
+  P=${PER_RANK:-2}
+  SWAP_MODES=${SWAP_MODES:-"two_lane:early=0.5 two_lane_placed:seat=oracle,early=0.5 \
+      two_lane_placed:seat=static,early=0.5 two_lane_swaps:fit=static,per_rank=$P,early=0.5"}
+  LOGS=$OUT/swaps step swaps 1500 $REPO $all $model --placements $PLACEMENTS --modes $SWAP_MODES
 fi
 
 # The checkout before the change, on the same nodes.
