@@ -2,7 +2,8 @@
 
 The library is `ops.py`, `plain.py` and `rbd.py`, plus `two_lane.py` built on `rbd.py`,
 `replicas.py`, which chooses replicas and routes to them, and `guests.py`, which
-chooses guests and pulls their weights from the ranks that own them. The benchmark is
+chooses guests and pulls their weights from the ranks that own them, and `swaps.py`,
+which moves experts between ranks for good. The benchmark is
 Qwen3.5-397B-A17B (400B 01): all 60 layers on 4 nodes of 80 GB GPUs, or its first 30
 layers on 2 nodes with `--layers 30`. Standalone benchmark scripts sit on top, and
 `benchmark/all2all/modes.py` builds every dispatch mode for both the layer benchmark
@@ -30,6 +31,19 @@ job scripts behind them are in [experiments/README.md](experiments/README.md).
 
 ## Next up
 
+- [ ] Swaps chosen online. `two_lane_swaps` follows a sequence fit offline to a
+  recording. An online version needs, per layer, the gain of moving each expert to
+  each node, summed over all ranks' tokens: one scatter per layer and one all-reduce
+  per forward. The fit is a descent by the best exact swap (`Swaps` in
+  `benchmark/prefetch_bound.py`), 10 s a layer on 8 CPU threads (400B 02).
+- [ ] What a placement is fit to. Fit to another text, swaps leave 79% of the pilots
+  and give 1.11x; fit to the timed batch, 75% and 1.12x to 1.19x. The inter-node time
+  follows what the busiest node receives (88% and 82%), not the pilots. Untried: a
+  search that minimizes the busiest node's pilots, a tighter load cap, and a fit to
+  more than one batch (400B 02).
+- [ ] Why one placement gained 10.5% in one job and 16.2% in the next, on the same
+  routing with equal pilot counts. The nodes differed, and the two fits are different
+  local optima; neither is separated (400B 02).
 - [ ] Inter-node transfer is the largest part of the forward on the target model: 700
   of 1,874 ms on 4 nodes with two-lane and `early=0.5` (400B 01). RBD already sends
   one row per token and node. NCCL's channels per peer are untried on this model
@@ -56,20 +70,20 @@ job scripts behind them are in [experiments/README.md](experiments/README.md).
 
 ## Performance
 
-- [ ] The rest of the plan's source half. The token kernel is 68 us of 0.58 ms; the
-  rest is about 45 small torch operations and the host sync. Doing that arithmetic on
-  the host was slower in the model, because its upload is a second synchronous copy.
-  Untried: a pinned, non-blocking upload, and expert ids built by the kernel that
-  already walks the runs (400B 01).
+- [ ] The rest of the plan's source half, 0.45 ms after 400B 02. The token kernel is
+  68 us; the rest is four kernel launches of about 30 us each, a dozen allocations
+  and the host sync. Untried: one buffer for all outputs, and the place and group
+  kernels as one launch.
 - [ ] The stage 1 pack. `with_meta` copies every token to append the metadata and the
   gather copies the rows again; one kernel could write the send rows. Two-lane's
   dispatch compute is 18 ms per forward on 4 nodes (400B 01).
-- [ ] Guests cannot pay for a transfer per layer at 4,096 tokens per rank: 8 guests
-  are 201 MB of weights against 34 MB of pilots per rank and direction, and they
-  remove 1 to 5% of the pilots (400B 01). The byte counts are equal near 40,000 tokens
-  per rank (an estimate). Open: guests held across forwards, which is what replicas
-  are, and a cap on what one rank sends, since the owner of the hot experts sends up to
-  21 guests in a layer while every rank receives 8.
+- [ ] Guests that are discarded after a layer cannot pay at 4,096 tokens per rank.
+  One guest per rank is what arrives under the attention, and it removes 1.5% of the
+  pilots; no choice of 4 per rank removes more than 4 to 12% of a layer's pilots
+  (400B 02). Left open: cover routing, in which a guest also serves tokens of other
+  nodes that visit its node anyway. With oracle guests it leaves 89% of the pilots at
+  4 per rank against 92%, and 61% at 16 against 73%, a count on 7 layers; the
+  transfer still does not fit.
 - [ ] Guests remove copies, not pilots, with top 10 routing: a pilot goes only when all
   of a token's copies on that node are guests. 16 oracle guests per rank leave 78% of
   the pilots on 4 nodes and 55% of the copies (400B 01). They would help a plain
@@ -146,7 +160,6 @@ job scripts behind them are in [experiments/README.md](experiments/README.md).
 Each comes back as one file that imports only public names: the plan and stage
 functions of `rbd.py`, and `ops.py`.
 
-- [ ] Hot-expert swaps. Replicas are back (`src/replicas.py`); swaps are not.
 - [ ] Low priority: the slice pipeline (`src/pipeline.py`) and the pilot rules `most`
   and `even`, removed with the sort-based plan. Commit c730d7e has them.
 - [ ] Low priority: Expert placement searches.
@@ -156,6 +169,18 @@ functions of `rbd.py`, and `ops.py`.
 
 Finished items move here with the date and where the result is written up.
 
+- [x] 2026-11-23. Expert swaps (`src/swaps.py`, `two_lane_swaps`): experts move to a
+  fitted placement, 2 swaps per rank and layer per forward under the attention.
+  2.011 to 1.816 s on the whole 400B model on 4 nodes with a placement fit to another
+  text (400B 02).
+- [x] 2026-11-23. The ceiling of prefetching (`benchmark/prefetch_bound.py`): oracle
+  guests, the linear bound on them, placements by exact swaps with a load cap, and
+  held-out scores (400B 02).
+- [x] 2026-11-23. One set of guest slots, fetched after the layer that used them; the
+  option to fetch under a layer is gone (400B 02).
+- [x] 2026-11-23. The plan's arithmetic after the count exchange as two kernels
+  (`_layout_kernel`, `_place_kernel`): source half 582 to 446 us on the 2-node shape
+  and 593 to 464 us on the 4-node shape (400B 02).
 - [x] 2026-11-23. The plan as kernels: `make_plan`, one kernel over the tokens with
   atomic adds in place of both sorts. 1.16 to 0.65 ms per layer on one A100, and 18.9
   to 10.4 ms of plan compute per forward on the 400B model's first 30 layers (400B 01).

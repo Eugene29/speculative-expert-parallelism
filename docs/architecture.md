@@ -52,6 +52,7 @@ Imports point one way: each layer imports only from the layers above it in this 
 | `benchmark/utils.py` | Launch, recorded routing, inputs, timing. | `init_dist`, `check_node_layout`, `load_routing`, `load_sample`, `expert_counts`, `make_inputs`, `time_ms` |
 | `src/two_lane.py` | RBD with stage 1 in two lanes, and optionally the direct rows' experts under the network lane. | `two_lane_rbd_combine_dispatch` |
 | `src/guests.py` | Guest experts: choosing a rank's guests from routing demand or from the pilots they remove, numbering them for RBD, and the pool that pulls their weights from the ranks that own them into slots all layers share. | `Guests`, `Request`, `remote_demand`, `choose_guests`, `pilot_credit`, `choose_guests_by_pilots`, `no_guests`, `home_ids`, `exchange_requests`, `GuestPool` |
+| `src/swaps.py` | Expert swaps: rounds of swaps a rank can make at once, the mover that exchanges their weights GPU to GPU in place, and the seats after a round. | `pack_rounds`, `reseat`, `Mover` |
 | `benchmark/all2all/modes.py` | Every dispatch-and-combine version behind one call, `mode(tokens, weights, expert, route)`. The layer benchmark and the model script both build their modes here. | `MODES`, `parse_mode`, `build_mode` |
 | `benchmark/all2all/combine_dispatch.py` | Every mode against plain on recorded routing, optionally with replicas. | |
 | `benchmark/all2all/baselines.py` | Tutel, DeepSpeed's MOELayer and AutoEP, and DeepEP behind the arguments of `plain_combine_dispatch`, with each library's settings as keyword arguments. | `tutel_combine_dispatch`, `ds_moe_combine_dispatch`, `autoep_combine_dispatch`, `capacity_kept`, `make_deepep_buffer`, `deepep_combine_dispatch` |
@@ -68,9 +69,11 @@ Imports point one way: each layer imports only from the layers above it in this 
 | `patches/` | Patches and build scripts for third-party code the baselines need: DeepEP across nodes over NVSHMEM, and X-MoE's two RBD fixes. | |
 | `benchmark/plan_cost.py` | The compute cost of RBD's plan on one GPU, with every rank of the group emulated in one process. | |
 | `benchmark/guest_choice.py` | The copies and pilots each way of choosing guests leaves, how evenly the nodes receive them, and how many guests a rank has to send, on recorded routing. CPU only. | |
+| `benchmark/prefetch_bound.py` | What prefetched experts can save at best, on recorded routing: oracle guests and the linear bound on them, placements found by exact swaps under a node load cap, a held-out score, and the seats and swap sequences the model scripts take. | |
 | `tests/checks.py` | The check the tests share: layouts, routings and the locally computed answer. One process per rank over gloo, all on GPU 0. | `LAYOUTS`, `Layout`, `run_check` |
 | `tests/test_rbd.py`, `tests/test_two_lane.py` | RBD and two-lane through that check, for every pilot rule. | |
 | `tests/test_guests.py` | Guests under RBD and two-lane through that check, for both placements and choices, and the pool against the owners' weights. | |
+| `tests/test_swaps.py` | Swap rounds against the sequence applied one swap at a time, and the mover against the seat table. | |
 | `tests/test_phase_clock.py` | The event clock on one GPU: compute events tile the run, a transfer in flight ends when its work does, and comm plus compute minus overlapped is the wall time. | |
 | `tests/test_replicas.py` | Replica choice, routing and relabeling, on CPU. | |
 | `scripts/`, `configs/` | Model-level runs through DeepSpeed: `scripts/ds_moe.py --modes` times the model with any mode of `modes.py` as its MoE layers' dispatch, and `--record` saves the routing. Its helpers are in `scripts/ds_utils.py`. `scripts/ds_guests.py` is the model mode `rbd_guests`. `scripts/jobs/gpu_prefetch.sh` is the job on Qwen3.5-397B-A17B, the target workload. `scripts/record_routing.py` records routing on many batches with Hugging Face, and `scripts/jobs/` holds the job scripts behind the experiment pages. | |

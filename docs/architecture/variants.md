@@ -69,10 +69,48 @@ launching DeepSpeed's grouped GEMM kernel once per weight tensor, with no host s
 runs on two-lane RBD by default: a guest turns a pilot into same-node rows, which the
 all2all over all ranks carries slowly and the node's own communicator does not.
 
-On the 400B model at 4,096 tokens per rank guests make the forward slower: 8 guests
-are 201 MB of weights a layer against 34 MB of pilots per rank and direction, and with
-top 10 routing they remove few pilots, since a pilot goes only when all of a token's
-copies on that node are guests (400B 01).
+On the 400B model at 4,096 tokens per rank guests do not pay. One guest per rank is
+what arrives inside the attention between two MoE layers (6.1 ms on the slowest rank,
+4 nodes); it removes 1.5% of the pilots and the forward does not change. More guests
+arrive late and slow the forward down. No choice of 4 guests per rank removes more
+than 4 to 12% of a layer's pilots, by a linear bound, since a pilot goes only when all
+of a token's copies on that node are guests (400B 01, 400B 02).
+
+## Swaps: `src/swaps.py`
+
+A swap exchanges two experts of different ranks for good. It costs no memory, and it
+changes the pilots of every token routed to either expert, on every node. A sequence
+of swaps leads to a placement in which experts that fire together share a node.
+
+1. `benchmark/prefetch_bound.py --placements` fits the sequence to a recording, per
+   layer: a descent by the best exact swap on the pilots of all tokens, under a cap
+   on the copies a node's experts get. Without the cap the hot experts gather on one
+   node, which then does twice the expert work, and the gain is gone. Swaps inside a
+   node follow, which deal each node's experts to its ranks by load.
+2. A seat is a rank's place for one expert, `rank * L + place`. `seat [E]` gives every
+   expert's seat. A layer runs RBD unchanged on `seat[route]`.
+3. `pack_rounds` cuts the sequence into rounds: swaps that share no seat, at most
+   `per_rank` per rank. Swaps that share a seat keep their order.
+4. `Mover.swap` moves one round's weights in one all2all per weight tensor, on a side
+   stream and a communicator of its own, into a staging buffer and then over the
+   seats. It starts after the work queued so far. `Mover.wait` makes a stream wait.
+5. `reseat` gives the seats after a round.
+
+In the model (`scripts/ds_swaps.py`, mode `two_lane_swaps`) every layer starts its next
+round when it has finished a forward, so the weights travel under the attention that
+follows and the layer uses its new seats in the next forward. Nothing is predicted.
+`scripts/ds_placed.py` (mode `two_lane_placed`) times a placement without moving
+weights, on the recorded routing; it and the real swaps time alike (1.823 and 1.816 s).
+
+On the whole 400B model on 4 nodes, swaps toward a placement fit to another text take
+the forward from 2.011 to 1.816 s, 1.11x, after 41 forwards of 2 swaps per rank and
+layer. A placement fit to the timed batch itself gives 1.12x to 1.19x. On 2 nodes
+swaps leave 88% of the pilots even when fit to the batch, so they are a 4-node tool
+(400B 02).
+
+A side stream reads the index tensors it was given after the call that queued the
+work has returned. `Mover` and `GuestPool` keep them: once freed, the main stream
+reuses their memory before the side stream has read them.
 
 The earlier design loaded guests from pinned host memory into `slots` rows of every
 layer's weights (commit c730d7e): `layers * slots` experts of GPU memory and a copy of
