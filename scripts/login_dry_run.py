@@ -3,7 +3,7 @@
 Spawns --ranks processes that share GPU 0 and talk over gloo, pretending to be
 --gpus-per-node ranks per node. A target that ends in .py runs as a script started by
 srun (scripts/ds_moe.py); any other target is a module of benchmark/ whose
-benchmark.utils.init_dist and check_placement are replaced. Outputs are real, so the
+benchmark.utils.init_dist and check_node_layout are replaced. Outputs are real, so the
 run checks that code runs and that modes agree. Timings mean nothing here.
 
 Usage:
@@ -14,7 +14,7 @@ Usage:
         --seq-len 512 --dtype float32 --profile events --modes autoep rbd two_lane
     # One layer on recorded routing.
     python scripts/login_dry_run.py benchmark.all2all.combine_dispatch RUN_DIR 0 \
-        --scaling weak --hidden 256 --gpus-per-node 2 --modes plain rbd
+        --hidden 256 --gpus-per-node 2 --modes plain rbd
 """
 import argparse
 import os
@@ -58,7 +58,7 @@ def worker(
         return rank, world, torch.device("cuda", 0)
 
     utils.init_dist = init_dist
-    utils.check_placement = lambda g: [f"fake{r // g}" for r in range(world)]
+    utils.check_node_layout = lambda g, min_nodes=2: [f"fake{r // g}" for r in range(world)]
     runpy.run_module(target, run_name="__main__")
 
 

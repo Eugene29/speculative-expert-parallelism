@@ -11,8 +11,7 @@ Redundancy-Bypassing Dispatch (RBD), plus two-lane, a variant of RBD, and two wa
 to cut RBD's inter-node rows: replicas of experts, and guests pulled from other nodes
 one layer ahead. It
 benchmarks them against Tutel, DeepSpeed's MOELayer and AutoEP, X-MoE and DeepEP, on
-routing recorded from a real model and inside the model itself. Features that were dropped and may come back are listed in
-[todo.md](todo.md).
+routing recorded from a real model and inside the model itself.
 
 ## Pages
 
