@@ -1,6 +1,6 @@
 # Dispatch: plain, RBD and two-lane
 
-How one layer's round trip works in each of the three algorithms of `src/`. Terms are
+How one layer's round trip works in each of the three algorithms of `spec_ep/`. Terms are
 in [concepts.md](concepts.md). Back to [overview.md](overview.md).
 
 ## Shared operations (`spec_ep/ops.py`)

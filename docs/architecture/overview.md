@@ -48,7 +48,7 @@ either implements this function, rewrites `route` before calling it, or measures
  benchmark/      one layer on recorded routing; CPU routing studies; microbenchmarks
                  benchmark/all2all/modes.py: every version behind one call
  ─────────────────────────────────────────────────────────────────────────────
- src/  (installs as the package spec_ep)
+ spec_ep/  (the package)
 
    placement: rewrite `route`, move weights            (placement.md)
      replicas.py   static second copies of experts on other nodes
@@ -68,7 +68,7 @@ either implements this function, rewrites `route` before calling it, or measures
  patches/                    patches and build scripts for third-party code
 ```
 
-Imports only point down. Within `src/`:
+Imports only point down. Within `spec_ep/`:
 
 - `ops.py` imports `phase_clock.py` and nothing else of the package.
 - `plain.py` and `rbd.py` are peers on top of `ops.py`. `two_lane.py` reuses the
@@ -79,7 +79,7 @@ Imports only point down. Within `src/`:
 
 ## File map
 
-### `src/` (package `spec_ep`)
+### `spec_ep/`
 
 | File | Role | Entry points |
 |---|---|---|
@@ -116,7 +116,7 @@ Imports only point down. Within `src/`:
 | `scripts/run_ds.sh`, `run_benchmark.sh`, `jobs/` | NCCL environment and `srun` lines; `jobs/` holds whole-allocation experiment scripts. |
 | `configs/qwen_ep{N}[_rbd].json` | DeepSpeed configs: AutoEP over N ranks, optionally with RBD as its backend. |
 | `tests/checks.py` | The shared end-to-end check: one process per rank over gloo, experts that scale by `1 + id`, a locally computed answer. |
-| `tests/test_*.py` | One file per `src/` module that has tests: `rbd`, `two_lane`, `replicas`, `guests`, `swaps`, `phase_clock`. |
+| `tests/test_*.py` | One file per `spec_ep/` module that has tests: `rbd`, `two_lane`, `replicas`, `guests`, `swaps`, `phase_clock`. |
 
 ## Reading order
 

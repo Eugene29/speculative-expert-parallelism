@@ -1,6 +1,6 @@
 # Harness: modes, benchmarks, the model run and tests
 
-How the algorithms of `src/` are checked, timed and run inside a real model. Back to
+How the algorithms of `spec_ep/` are checked, timed and run inside a real model. Back to
 [overview.md](overview.md).
 
 ## Three levels of evidence
@@ -129,5 +129,5 @@ with fake ranks on the login node. Its outputs are real; its timings mean nothin
   limit, run from a copy of the script saved next to its output.
 - `logs/`, `models/`, `profiles/` and `archive/` are not in git. Recorded routing
   lives under `logs/`.
-- `pip install -e . --no-build-isolation` makes `src/` importable as `spec_ep`.
+- `pip install -e . --no-build-isolation` makes `spec_ep` importable.
   Benchmarks and scripts also need the repo root on `PYTHONPATH`.
