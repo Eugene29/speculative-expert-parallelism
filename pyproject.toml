@@ -9,13 +9,10 @@ description = "Speculative expert parallelism communication for MoE models."
 requires-python = ">=3.10"
 dependencies = ["torch"]
 
-# src/ installs as spec_ep, so `from spec_ep.rbd import rbd_combine_dispatch` works
-# from any repo. Install into the env with: pip install -e . --no-build-isolation
+# Install into the env so `from spec_ep.rbd import rbd_combine_dispatch` works from any
+# repo: pip install -e . --no-build-isolation
 [tool.setuptools]
 packages = ["spec_ep"]
-
-[tool.setuptools.package-dir]
-spec_ep = "src"
 
 [tool.pytest.ini_options]
 markers = ["smoke: the one RBD layout to run during development, with -m smoke"]
