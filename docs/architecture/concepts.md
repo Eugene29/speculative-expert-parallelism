@@ -1,61 +1,79 @@
 # Concepts
 
-Back to the [architecture map](../architecture.md).
+The words the code and its docstrings use, and the assumptions every module makes.
+Back to [overview.md](overview.md).
 
-## Vocabulary
+## Layout
 
 | Term | Meaning |
 |---|---|
-| rank | One GPU process. |
-| node | A machine holding `G` ranks (`gpus_per_node`). Ranks are numbered node by node. |
-| EP group | The ranks that together hold one copy of every expert (`ep_group`). By default, all ranks. |
-| local group | The ranks of one node (`local_group`). |
-| `E`, `L` | Experts in total, and experts per rank (`L = E // ranks in the EP group`). |
-| token | One row of the layer input, `[H]`. |
-| route | `[T, k]` expert ids: the `k` experts of each of this rank's `T` tokens. |
-| weights | `[T, k]` combine weights; `weights[t, j]` scales the output of expert `route[t, j]`. |
-| copy | One (token, expert) pair. A rank has `T * k` copies. |
-| direct copy | A copy whose expert is on the token's own node. |
-| pilot | The single row sent to another node on behalf of all of a token's copies there. |
-| pilot rank | The rank on that node which receives the pilot. Chosen by the pilot rule. |
-| replica | A row the pilot rank forwards to one expert on its node. |
-| expert function | `expert(rows, expert_ids) -> outputs`, same row order. Supplied by the caller. RBD and two-lane call it with rows grouped by expert, ids ascending. |
+| rank | One process with one GPU. |
+| node | A machine holding `G` ranks (4 on Perlmutter). Ranks of a node talk over NVLink; nodes talk over the network. |
+| `ep_group` | The process group whose ranks hold one layer's experts. `None` means all ranks. |
+| `local_group` | The process group of this rank's node. |
+| home | The rank (or node) an expert lives on in the model as loaded. |
 
-## One token's round trip
+Letters used throughout: `E` experts in total, `W` ranks, `G` ranks per node,
+`L = E // W` experts per rank, `H` token width, `k` experts per token.
 
-The setting is two nodes of four ranks each. Token `t` starts on rank 1, which is on
-node 0. It is routed to four experts:
+## Rows
 
-- expert `a` on rank 2, on the same node;
-- experts `b` and `c` on rank 5, on node 1;
-- expert `d` on rank 7, on node 1.
+| Term | Meaning |
+|---|---|
+| route | `[num_tokens, k]` expert ids the router picked for each token. |
+| copy | One (token, expert) pair. A token has `k` copies. Plain sends one row per copy. |
+| direct row | A copy whose expert is on the token's own node. It goes straight to the expert's rank. |
+| pilot | The one row RBD sends between nodes per (token, other node). |
+| pilot rank | The rank on the other node that receives the pilot and copies it to the token's experts there. |
+| replica (RBD sense) | A copy a pilot rank makes inside its node, in stage 2. |
+| stage 1 / stage 2 | Stage 1 crosses nodes over `ep_group`. Stage 2 stays inside a node over `local_group`. |
+| plan | Every index, split size and weight of one call, built before any token moves (`rbd.Plan`). |
 
-With RBD the round trip has six steps.
+An example with `k = 8`, two nodes, a token on node A whose experts are 3 on A and 5
+on B:
 
-1. **Stage 1 dispatch.** Rank 1 sends two rows. One goes straight to rank 2 for
-   expert `a`; this is a direct row. The other goes to rank 5 and stands for all
-   three experts on node 1; this is the pilot. Under the `rail` rule, rank 5 is
-   chosen because it has the same position within its node as rank 1 has in its own.
-2. **Stage 2 dispatch.** Rank 5 copies the pilot once per expert on its node. Two
-   copies stay on rank 5, for `b` and `c`. One goes to rank 7, for `d`. Nothing
-   leaves node 1 in this step.
-3. **Experts.** Ranks 2, 5 and 7 run their experts on the rows they hold.
-4. **Stage 2 combine.** Rank 7 returns the output of `d` to rank 5. Rank 5 scales the
-   three outputs by their weights and adds them into a single row.
-5. **Stage 1 combine.** Rank 2 returns the output of `a` to rank 1, and rank 5
-   returns its single summed row to rank 1.
-6. **Final merge.** Rank 1 scales the output of `a` by its weight and adds the summed
-   row from rank 5. That is the token's output.
+| | rows A → B | rows inside A | rows inside B |
+|---|---|---|---|
+| plain | 5 | 3 | 0 |
+| RBD | 1 pilot | 3 direct | 5 stage 2 copies |
 
-One row crossed the network in each direction. A plain all2all sends one row per
-copy, so it would have sent three rows across the network for this token and three
-back. That saving is the point of RBD.
+The count of pilots, summed over tokens, is the number most of the repo tries to push
+down. "Copies" (the plain count) and "pilots" (the RBD count) are reported side by
+side in every routing study.
 
-## Assumptions
+## Placement
 
-- **Contiguous experts.** Expert `e` lives on rank `e // L` of the EP group.
-- **Contiguous nodes.** Ranks are numbered node by node, `G` per node.
-  `check_node_layout` in `benchmark/utils.py` checks this at launch.
-- **Collective calls.** Every rank must make the same call at the same time,
-  including ranks that have no tokens.
+| Term | Meaning |
+|---|---|
+| replica (placement sense) | A static second copy of an expert held by a node that is not its home (`replicas.py`). Not the same thing as RBD's stage 2 replicas. |
+| `held` | `[num_nodes, E]` bool table: which node holds which expert, at home or as a replica. |
+| source routing / cover routing | Two ways to use replicas. Source: a copy stays on the token's node if it can. Cover: a token picks the fewest nodes that together hold all its experts. |
+| guest | An expert of another node whose weights a rank holds for one layer only (`guests.py`). |
+| slot | A rank's place for one guest. All layers share the same slots. |
+| unique / redundant | Guest placements: a node's ranks split the guests between them, or every rank picks its own. |
+| seat | A rank's place for one expert, `rank * L + place`. `seat[e]` starts as `e` and changes when experts are swapped (`swaps.py`). |
+| swap, round | A swap exchanges the experts of two seats for good. A round is a set of swaps that can travel at once. |
+| grown numbering | Expert ids after every rank's block grew from `L` to `L + slots` (or `L +` replica slots). A guest or replica is a new id after its rank's own experts. |
+| oracle / static / speculative | Where a choice of guests or replicas comes from: the batch itself (an upper bound), another recorded batch, or the next layer's router applied one layer early. |
+
+## Measurement
+
+| Term | Meaning |
+|---|---|
+| mode | One named `combine_dispatch` version with its settings, e.g. `tutel:capacity_factor=1,degree=2`. |
+| recorded routing | `RUN_DIR/experts_rank{r}.pt`, a `[layers, tokens, k]` tensor of expert ids from a real forward. Benchmarks replay it with random tokens. |
+| comm / compute event | What `phase_clock` splits a forward into. A comm event names its link: `intra`, `inter` or `both`. |
+| overlapped | Time during which two events ran at once. `wall = comm + compute - overlapped`. |
+
+## Assumptions every module makes
+
+- **Contiguous experts.** Expert `e` lives on rank `e // L`. Placement modules keep
+  this true by renumbering, never by breaking it.
+- **Contiguous nodes.** Ranks are numbered node by node, `G` per node, and
+  `local_group` lists a node's ranks in `ep_group` order.
+- **Collective calls.** Every rank of a group makes the same calls in the same order,
+  including ranks with no tokens.
 - **Forward only.** The all2alls carry no gradients.
+- **GPU for RBD.** The plan is Triton. Tests and dry runs put every fake rank on one GPU.
+- **One host sync per plan.** NCCL needs split sizes on the host before it can
+  receive. The code is shaped to read them exactly once per call.
