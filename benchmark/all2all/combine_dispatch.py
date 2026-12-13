@@ -105,6 +105,7 @@ import torch.nn.functional as F
 from torch.profiler import ProfilerActivity, profile
 
 from benchmark.all2all.modes import NEED_TWO_NODES, PADDED, build_mode, parse_mode
+from benchmark.run_meta import write_meta
 from benchmark.utils import (
     check_node_layout,
     init_dist,
@@ -214,6 +215,8 @@ if __name__ == "__main__":
     selected = {name for name, _ in parsed.values()}
 
     rank, world, device = init_dist()
+    if rank == 0:
+        write_meta(args.trace)
     hosts = check_node_layout(G, min_nodes=1)
     num_nodes = world // G
     if E % world != 0:

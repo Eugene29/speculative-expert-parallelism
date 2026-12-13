@@ -111,6 +111,7 @@ from deepspeed.module_inject.auto_ep_layer import AutoEPMoELayer
 from torch.profiler import record_function
 from transformers import AutoTokenizer, Qwen3_5MoeForCausalLM
 
+from benchmark.run_meta import write_meta
 from benchmark.all2all.modes import GROUPED, MODES, Mode, build_mode, parse_mode
 from spec_ep.phase_clock import Event, PhaseClock, Totals, totals, write_trace
 
@@ -546,6 +547,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Load the model once, then check, time, trace and profile a forward under every mode."""
     args = parse_args()
+    if rank == 0:
+        write_meta(logs)
     model_id, seq_len = args.model, args.seq_len
     full_collections = watch_full_collections()
 

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Find and describe saved runs, from any directory. See tools_ai/runs.py for the details.
+#
+# Usage:
+#   tools_ai/bin/runs list [--kind routing|trace|events|nsys|out|meta] [--since YYYY-MM-DD] [--grep TEXT] [--root DIR]
+#   tools_ai/bin/runs show DIR
+#
+# Runs under the spec-EP env's python; set PY to use another.
+repo="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
+PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" \
+  exec "${PY:-/global/cfs/cdirs/m5421/eku/envs/spec-EP/bin/python}" -m tools_ai.runs "$@"

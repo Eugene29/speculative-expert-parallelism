@@ -11,7 +11,7 @@ Batch r of data/short_text.txt is what rank r gets in ds_moe.py, so recording a 
 that ds_moe.py also recorded checks this script against it.
 
 Usage:
-    LOGS=logs/$(date +%Y-%m-%d_%H-%M-%S) srun -N 1 -n 1 --gpus 4 \
+    LOGS=logs/$(date +%Y-%m-%d_%H-%M-%S) PYTHONPATH=$PWD srun -N 1 -n 1 --gpus 4 \
         python -u scripts/record_routing.py --text data/long_text.txt --batches 0 1 2 40 80
 """
 import argparse
@@ -22,6 +22,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
+from benchmark.run_meta import write_meta
 from hf_forward import load_model
 
 if __name__ == "__main__":
@@ -33,7 +34,7 @@ if __name__ == "__main__":
                         help="Batches to record, as offsets into the text in units of --seq-len")
     args = parser.parse_args()
     out = Path(os.environ["LOGS"])
-    out.mkdir(parents=True, exist_ok=True)
+    write_meta(out)
 
     text = " ".join(Path(args.text).read_text(encoding="utf-8").split())
     input_ids = AutoTokenizer.from_pretrained(args.model)(
