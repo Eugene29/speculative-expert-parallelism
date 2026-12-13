@@ -51,3 +51,86 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
 ```
+
+## profile
+
+Answers questions about torch-profiler traces without opening them. How to read its
+output and the gotchas: [commands/profile.md](commands/profile.md).
+
+```
+$ tools_ai/bin/profile --help
+usage: profile [-h] {overview,window,kernels,compare,ranks} ...
+
+Answer questions about torch-profiler traces without opening them.
+
+positional arguments:
+  {overview,window,kernels,compare,ranks}
+    overview            Where the forward's time went, per step, and its idle
+                        gaps
+    window              Every event between two times
+    kernels             The kernels that cost the most
+    compare             Two traces side by side
+    ranks               One mode's traces of every rank
+
+options:
+  -h, --help            show this help message and exit
+
+$ tools_ai/bin/profile overview --help
+usage: profile overview [-h] [--gaps GAPS] trace
+
+positional arguments:
+  trace
+
+options:
+  -h, --help   show this help message and exit
+  --gaps GAPS  Idle gaps to list (default 5)
+
+$ tools_ai/bin/profile window --help
+usage: profile window [-h] --start START --end END [--stream STREAM]
+                      [--grep GREP] [--min-ms MIN_MS] [--cpu] [--limit LIMIT]
+                      trace
+
+positional arguments:
+  trace
+
+options:
+  -h, --help       show this help message and exit
+  --start START    ms from the forward's start
+  --end END
+  --stream STREAM  Only this GPU stream
+  --grep GREP      Only names that match this regular expression
+  --min-ms MIN_MS  Only events at least this long
+  --cpu            Also list PyTorch operations and CUDA calls
+  --limit LIMIT    Rows to print (default 200)
+
+$ tools_ai/bin/profile kernels --help
+usage: profile kernels [-h] [--step STEP] [--top TOP] trace
+
+positional arguments:
+  trace
+
+options:
+  -h, --help   show this help message and exit
+  --step STEP  Only this step path and the steps inside it
+  --top TOP
+
+$ tools_ai/bin/profile compare --help
+usage: profile compare [-h] a b
+
+positional arguments:
+  a
+  b
+
+options:
+  -h, --help  show this help message and exit
+
+$ tools_ai/bin/profile ranks --help
+usage: profile ranks [-h] directory mode
+
+positional arguments:
+  directory
+  mode
+
+options:
+  -h, --help  show this help message and exit
+```

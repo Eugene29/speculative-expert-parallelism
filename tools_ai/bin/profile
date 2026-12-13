@@ -1,0 +1,14 @@
+#!/bin/bash
+# Answer questions about torch-profiler traces, from any directory. See tools_ai/profile.py.
+#
+# Usage:
+#   tools_ai/bin/profile overview TRACE
+#   tools_ai/bin/profile window TRACE --start MS --end MS [--stream N] [--grep RE] [--min-ms MS] [--cpu]
+#   tools_ai/bin/profile kernels TRACE [--step PATH]
+#   tools_ai/bin/profile compare TRACE_A TRACE_B
+#   tools_ai/bin/profile ranks DIR MODE
+#
+# Runs under the spec-EP env's python; set PY to use another.
+repo="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
+PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" \
+  exec "${PY:-/global/cfs/cdirs/m5421/eku/envs/spec-EP/bin/python}" -m tools_ai.profile "$@"
